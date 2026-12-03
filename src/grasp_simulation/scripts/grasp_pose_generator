@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+
+import copy
+import math
+
+import rclpy
+from geometry_msgs.msg import PoseStamped
+from rclpy.node import Node
+
+
+class GraspPoseGenerator(Node):
+    def __init__(self):
+        super().__init__('grasp_pose_generator')
+        self.declare_parameter('cup_pose_topic', '/perception/cup_pose')
+        self.declare_parameter('pregrasp_topic', '/grasp/pregrasp_pose')
+        self.declare_parameter('grasp_topic', '/grasp/grasp_pose')
+        self.declare_parameter('lift_topic', '/grasp/lift_pose')
+        self.declare_parameter('pregrasp_distance', 0.12)
+        self.declare_parameter('lift_height', 0.10)
+        self.declare_parameter('up_x', 0.0)
+        self.declare_parameter('up_y', 0.0)
+        self.declare_parameter('up_z', 1.0)
+        self.declare_parameter('grasp_orientation_x', 1.0)
+        self.declare_parameter('grasp_orientation_y', 0.0)
+        self.declare_parameter('grasp_orientation_z', 0.0)
+        self.declare_parameter('grasp_orientation_w', 0.0)
+
+        self.pregrasp_pub = self.create_publisher(
+            PoseStamped, self.get_parameter('pregrasp_topic').value, 10)
+        self.grasp_pub = self.create_publisher(
+            PoseStamped, self.get_parameter('grasp_topic').value, 10)
+        self.lift_pub = self.create_publisher(
+            PoseStamped, self.get_parameter('lift_topic').value, 10)
+        self.create_subscription(
+            PoseStamped, self.get_parameter('cup_pose_topic').value,
+            self._on_cup_pose, 10)
+
+    def _on_cup_pose(self, cup_pose):
+        up = [
+            float(self.get_parameter('up_x').value),
+            float(self.get_parameter('up_y').value),
+            float(self.get_parameter('up_z').value),
+        ]
+        norm = math.sqrt(sum(value * value for value in up))
+        if norm < 1e-6:
+            self.get_logger().error('Approach up vector must be nonzero')
+            return
+        up = [value / norm for value in up]
+
+        orientation = [
+            float(self.get_parameter('grasp_orientation_x').value),
+            float(self.get_parameter('grasp_orientation_y').value),
+            float(self.get_parameter('grasp_orientation_z').value),
+            float(self.get_parameter('grasp_orientation_w').value),
+        ]
+        orientation_norm = math.sqrt(sum(value * value for value in orientation))
+        if orientation_norm < 1e-6:
+            self.get_logger().error('Grasp orientation quaternion must be nonzero')
+            return
+        orientation = [value / orientation_norm for value in orientation]
+
+        def target(offset):
+            pose = copy.deepcopy(cup_pose)
+            pose.pose.position.x += up[0] * offset
+            pose.pose.position.y += up[1] * offset
+            pose.pose.position.z += up[2] * offset
+            (pose.pose.orientation.x, pose.pose.orientation.y,
+             pose.pose.orientation.z, pose.pose.orientation.w) = orientation
+            return pose
+
+        pregrasp = target(float(self.get_parameter('pregrasp_distance').value))
+        grasp = target(0.0)
+        lift = target(float(self.get_parameter('lift_height').value))
+        self.pregrasp_pub.publish(pregrasp)
+        self.grasp_pub.publish(grasp)
+        self.lift_pub.publish(lift)
+
+
+def main():
+    rclpy.init()
+    node = GraspPoseGenerator()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

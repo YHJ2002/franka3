@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+
+import math
+
+import rclpy
+from control_msgs.action import FollowJointTrajectory, GripperCommand
+from rclpy.action import ActionClient, ActionServer
+from rclpy.node import Node
+from std_srvs.srv import Trigger
+from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
+
+
+class SimHardwareAdapter(Node):
+    def __init__(self):
+        super().__init__('sim_hardware_adapter')
+        self.declare_parameter('arm_controller_action',
+                               '/fr3_arm_controller/follow_joint_trajectory')
+        self.declare_parameter('hand_controller_action',
+                               '/fr3_hand_controller/follow_joint_trajectory')
+        self.declare_parameter('gripper_motion_time', 2.0)
+        self.declare_parameter('max_gripper_width', 0.08)
+
+        self.arm_client = ActionClient(
+            self, FollowJointTrajectory,
+            self.get_parameter('arm_controller_action').value)
+        self.hand_client = ActionClient(
+            self, FollowJointTrajectory,
+            self.get_parameter('hand_controller_action').value)
+        self.arm_server = ActionServer(
+            self, FollowJointTrajectory, '/robot/execute_trajectory',
+            execute_callback=self._execute_arm)
+        self.gripper_server = ActionServer(
+            self, GripperCommand, '/robot/gripper_command',
+            execute_callback=self._execute_gripper)
+        self.home_service = self.create_service(
+            Trigger, '/robot/gripper_home', self._home_gripper)
+
+    @staticmethod
+    def _home_gripper(_request, response):
+        response.success = True
+        response.message = 'Gazebo gripper does not require homing'
+        return response
+
+    async def _execute_arm(self, goal_handle):
+        result = FollowJointTrajectory.Result()
+        if not self.arm_client.server_is_ready():
+            result.error_code = FollowJointTrajectory.Result.INVALID_GOAL
+            result.error_string = 'Simulation arm controller is unavailable'
+            goal_handle.abort()
+            return result
+
+        controller_goal = await self.arm_client.send_goal_async(goal_handle.request)
+        if not controller_goal.accepted:
+            result.error_code = FollowJointTrajectory.Result.INVALID_GOAL
+            result.error_string = 'Simulation arm controller rejected the trajectory'
+            goal_handle.abort()
+            return result
+
+        controller_result = await controller_goal.get_result_async()
+        result = controller_result.result
+        if result.error_code == FollowJointTrajectory.Result.SUCCESSFUL:
+            goal_handle.succeed()
+        else:
+            goal_handle.abort()
+        return result
+
+    async def _execute_gripper(self, goal_handle):
+        command = goal_handle.request.command
+        width = float(command.position)
+        effort = float(command.max_effort)
+        result = GripperCommand.Result()
+        max_width = float(self.get_parameter('max_gripper_width').value)
+        if not math.isfinite(width) or width < 0.0 or width > max_width:
+            result.position = 0.0
+            result.effort = 0.0
+            result.stalled = False
+            result.reached_goal = False
+            goal_handle.abort()
+            return result
+        if not self.hand_client.server_is_ready():
+            result.position = 0.0
+            result.effort = 0.0
+            result.stalled = False
+            result.reached_goal = False
+            goal_handle.abort()
+            return result
+
+        trajectory = JointTrajectory()
+        trajectory.joint_names = ['fr3_finger_joint1', 'fr3_finger_joint2']
+        point = JointTrajectoryPoint()
+        point.positions = [width * 0.5, width * 0.5]
+        duration = float(self.get_parameter('gripper_motion_time').value)
+        point.time_from_start.sec = int(duration)
+        point.time_from_start.nanosec = int((duration % 1.0) * 1_000_000_000)
+        trajectory.points = [point]
+
+        controller_goal = FollowJointTrajectory.Goal()
+        controller_goal.trajectory = trajectory
+        accepted_goal = await self.hand_client.send_goal_async(controller_goal)
+        if not accepted_goal.accepted:
+            result.position = 0.0
+            result.effort = 0.0
+            result.stalled = False
+            result.reached_goal = False
+            goal_handle.abort()
+            return result
+
+        controller_result = await accepted_goal.get_result_async()
+        result.position = width
+        result.effort = effort
+        result.stalled = False
+        result.reached_goal = (
+            controller_result.result.error_code ==
+            FollowJointTrajectory.Result.SUCCESSFUL)
+        if result.reached_goal:
+            goal_handle.succeed()
+        else:
+            goal_handle.abort()
+        return result
+
+
+def main():
+    rclpy.init()
+    node = SimHardwareAdapter()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

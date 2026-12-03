@@ -1,0 +1,487 @@
+#!/usr/bin/env python3
+
+import copy
+import math
+
+import rclpy
+from control_msgs.action import FollowJointTrajectory, GripperCommand
+from geometry_msgs.msg import PoseStamped
+from moveit_msgs.action import MoveGroup
+from moveit_msgs.msg import (
+    BoundingVolume,
+    AttachedCollisionObject,
+    Constraints,
+    CollisionObject,
+    MotionPlanRequest,
+    OrientationConstraint,
+    PlanningOptions,
+    PositionConstraint,
+    PlanningScene,
+    RobotState,
+)
+from moveit_msgs.srv import ApplyPlanningScene, GetCartesianPath
+from rclpy.action import ActionClient
+from rclpy.clock import Clock, ClockType
+from rclpy.node import Node
+from shape_msgs.msg import SolidPrimitive
+from std_srvs.srv import Trigger
+from tf2_ros import Buffer, TransformListener
+
+CUP_HEIGHT = 0.0566667
+CUP_RADIUS = 0.0266667
+
+
+class CupGraspExecutor(Node):
+    def __init__(self):
+        super().__init__('cup_grasp_executor')
+        self.declare_parameter('auto_start', True)
+        self.declare_parameter('planning_time', 8.0)
+        self.declare_parameter('position_tolerance', 0.012)
+        self.declare_parameter('grasp_width', 0.05324)
+        self.declare_parameter('gripper_max_effort', 20.0)
+        self.declare_parameter('approach_velocity_scaling', 0.10)
+        self.declare_parameter('approach_acceleration_scaling', 0.10)
+        self.poses = {}
+        self.poses_locked = False
+        self.phase = 'WAIT_POSES'
+        self.in_flight = False
+        self.failed = False
+        self.logged_poses = set()
+        self.last_wait_log = 0
+        self._subscriptions = [
+            self.create_subscription(PoseStamped, '/perception/cup_pose',
+                                    lambda msg: self._pose('cup', msg), 10),
+            self.create_subscription(PoseStamped, '/grasp/pregrasp_pose',
+                                    lambda msg: self._pose('pregrasp', msg), 10),
+            self.create_subscription(PoseStamped, '/grasp/grasp_pose',
+                                    lambda msg: self._pose('grasp', msg), 10),
+            self.create_subscription(PoseStamped, '/grasp/lift_pose',
+                                    lambda msg: self._pose('lift', msg), 10),
+        ]
+        self.move_client = ActionClient(self, MoveGroup, '/move_action')
+        self.cartesian_client = self.create_client(
+            GetCartesianPath, '/compute_cartesian_path')
+        self.arm_client = ActionClient(
+            self, FollowJointTrajectory,
+            '/robot/execute_trajectory')
+        self.gripper_client = ActionClient(
+            self, GripperCommand, '/robot/gripper_command')
+        self.scene_client = self.create_client(ApplyPlanningScene, '/apply_planning_scene')
+        self.home_client = self.create_client(Trigger, '/robot/gripper_home')
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+        self.timer = self.create_timer(
+            0.2, self._tick, clock=Clock(clock_type=ClockType.STEADY_TIME))
+        self.get_logger().info('Waiting for cup grasp poses')
+
+    def _pose(self, key, msg):
+        if self.poses_locked:
+            return
+        if msg.header.frame_id != 'fr3_link0':
+            self.get_logger().error(
+                f'Rejecting {key} pose in unexpected frame {msg.header.frame_id!r}')
+            return
+        if all(math.isfinite(v) for v in (
+                msg.pose.position.x, msg.pose.position.y, msg.pose.position.z,
+                msg.pose.orientation.x, msg.pose.orientation.y,
+                msg.pose.orientation.z, msg.pose.orientation.w)):
+            self.poses[key] = copy.deepcopy(msg)
+            if key not in self.logged_poses:
+                self.logged_poses.add(key)
+                self.get_logger().info(f'Received {key} pose')
+
+    def _tick(self):
+        if self.failed or self.in_flight:
+            return
+        try:
+            self._tick_once()
+        except Exception as exc:
+            self._stop(f'Grasp state {self.phase} failed: {exc}')
+
+    def _tick_once(self):
+        if self.phase == 'WAIT_POSES':
+            if not self.get_parameter('auto_start').value:
+                return
+            if len(self.poses) != 4:
+                self._log_wait(f'Waiting for poses ({len(self.poses)}/4)')
+                return
+            if not self.scene_client.service_is_ready():
+                self._log_wait('Waiting for MoveIt planning-scene service')
+                return
+            if not self.home_client.service_is_ready():
+                self._log_wait('Waiting for robot gripper homing interface')
+                return
+            self.poses = copy.deepcopy(self.poses)
+            self.poses_locked = True
+            cup = self.poses['cup'].pose.position
+            self.get_logger().info(
+                f'Locked cup pose at [{cup.x:.3f}, {cup.y:.3f}, {cup.z:.3f}] in fr3_link0')
+            self.in_flight = True
+            future = self.home_client.call_async(Trigger.Request())
+            future.add_done_callback(self._gripper_homed)
+            return
+        if self.phase == 'PREGRASP':
+            self._plan('pregrasp')
+        elif self.phase == 'OPEN':
+            self._hand(0.08, 'open')
+        elif self.phase == 'GRASP':
+            self._cartesian_plan('grasp')
+        elif self.phase == 'CLOSE':
+            self._hand(float(self.get_parameter('grasp_width').value), 'close')
+        elif self.phase == 'LIFT':
+            self._plan('lift')
+
+    def _log_wait(self, message):
+        now = self.get_clock().now().nanoseconds
+        if now - self.last_wait_log > 5_000_000_000:
+            self.last_wait_log = now
+            self.get_logger().info(message)
+
+    @staticmethod
+    def _table_collision():
+        table = CollisionObject()
+        table.header.frame_id = 'fr3_link0'
+        table.id = 'work_table_top'
+        box = SolidPrimitive()
+        box.type = SolidPrimitive.BOX
+        box.dimensions = [1.5, 1.0, 0.06]
+        pose = PoseStamped().pose
+        pose.position.z = -0.03
+        pose.orientation.w = 1.0
+        table.primitives = [box]
+        table.primitive_poses = [pose]
+        table.operation = CollisionObject.ADD
+        return table
+
+    def _cup_collision(self):
+        cup = CollisionObject()
+        cup.header.frame_id = 'fr3_link0'
+        cup.id = 'plastic_cup'
+        cylinder = SolidPrimitive()
+        cylinder.type = SolidPrimitive.CYLINDER
+        cylinder.dimensions = [CUP_HEIGHT, CUP_RADIUS]
+        cup.primitives = [cylinder]
+        cup.primitive_poses = [copy.deepcopy(self.poses['cup'].pose)]
+        cup.operation = CollisionObject.ADD
+        return cup
+
+    def _scene_ready(self, future):
+        self.in_flight = False
+        try:
+            if not future.result().success:
+                raise RuntimeError('MoveIt rejected the tabletop collision scene')
+        except Exception as exc:
+            self._stop(f'Could not set the planning scene: {exc}')
+            return
+        self.get_logger().info('Planning scene contains the tabletop and cup')
+        self.phase = 'PREGRASP'
+
+    def _gripper_homed(self, future):
+        self.in_flight = False
+        try:
+            response = future.result()
+            if not response.success:
+                raise RuntimeError(response.message or 'gripper homing failed')
+        except Exception as exc:
+            self._stop(f'Could not home the gripper: {exc}')
+            return
+        self.get_logger().info('Gripper homing completed')
+        request = ApplyPlanningScene.Request()
+        request.scene = PlanningScene()
+        request.scene.is_diff = True
+        request.scene.robot_state = RobotState()
+        request.scene.robot_state.is_diff = True
+        request.scene.world.collision_objects.extend([
+            self._table_collision(), self._cup_collision()])
+        self.in_flight = True
+        future = self.scene_client.call_async(request)
+        future.add_done_callback(self._scene_ready)
+        self.get_logger().info('Adding tabletop collision object to MoveIt')
+
+    def _plan(self, key):
+        if not self.move_client.server_is_ready():
+            self._log_wait('Waiting for MoveIt move_action')
+            return
+        goal = MoveGroup.Goal()
+        request = MotionPlanRequest()
+        request.group_name = 'fr3_arm'
+        request.pipeline_id = 'move_group'
+        request.planner_id = 'RRTConnectkConfigDefault'
+        request.allowed_planning_time = float(self.get_parameter('planning_time').value)
+        request.num_planning_attempts = 5
+        request.max_velocity_scaling_factor = 0.25
+        request.max_acceleration_scaling_factor = 0.2
+        request.start_state.is_diff = True
+        request.goal_constraints = [self._pose_constraints(self.poses[key])]
+        goal.request = request
+        goal.planning_options = PlanningOptions()
+        goal.planning_options.plan_only = True
+        self.in_flight = True
+        future = self.move_client.send_goal_async(goal)
+        future.add_done_callback(lambda result: self._plan_accepted(result, key))
+
+    def _cartesian_plan(self, key):
+        if not self.cartesian_client.service_is_ready():
+            self._log_wait('Waiting for MoveIt compute_cartesian_path service')
+            return
+        request = GetCartesianPath.Request()
+        request.header = self.poses[key].header
+        request.start_state.is_diff = True
+        request.group_name = 'fr3_arm'
+        request.link_name = 'fr3_hand_tcp'
+        request.waypoints = [self.poses[key].pose]
+        request.max_step = 0.005
+        request.jump_threshold = 0.0
+        request.avoid_collisions = True
+        request.max_velocity_scaling_factor = float(
+            self.get_parameter('approach_velocity_scaling').value)
+        request.max_acceleration_scaling_factor = float(
+            self.get_parameter('approach_acceleration_scaling').value)
+        self.in_flight = True
+        future = self.cartesian_client.call_async(request)
+        future.add_done_callback(lambda result: self._cartesian_plan_done(result, key))
+
+    def _cartesian_plan_done(self, future, key):
+        try:
+            result = future.result()
+            if result.error_code.val != result.error_code.SUCCESS:
+                raise RuntimeError(f'MoveIt Cartesian error code {result.error_code.val}')
+            if result.fraction < 0.99 or not result.solution.joint_trajectory.points:
+                raise RuntimeError(
+                    f'MoveIt completed only {result.fraction:.1%} of the straight approach')
+            self.get_logger().info('Planned straight Cartesian approach; executing')
+            self._execute_trajectory(result.solution.joint_trajectory, key)
+        except Exception as exc:
+            self._stop(f'Planning {key} Cartesian approach failed: {exc}')
+
+    def _pose_constraints(self, target):
+        tolerance = float(self.get_parameter('position_tolerance').value)
+        constraints = Constraints()
+        constraints.name = 'cup_' + target.header.frame_id
+        position = PositionConstraint()
+        position.header = target.header
+        position.link_name = 'fr3_hand_tcp'
+        position.weight = 1.0
+        region = BoundingVolume()
+        sphere = SolidPrimitive()
+        sphere.type = SolidPrimitive.SPHERE
+        sphere.dimensions = [tolerance]
+        region.primitives = [sphere]
+        region.primitive_poses = [target.pose]
+        position.constraint_region = region
+        orientation = OrientationConstraint()
+        orientation.header = target.header
+        orientation.link_name = 'fr3_hand_tcp'
+        orientation.orientation = target.pose.orientation
+        orientation.absolute_x_axis_tolerance = 0.12
+        orientation.absolute_y_axis_tolerance = 0.12
+        orientation.absolute_z_axis_tolerance = 0.20
+        orientation.weight = 1.0
+        constraints.position_constraints = [position]
+        constraints.orientation_constraints = [orientation]
+        return constraints
+
+    def _plan_accepted(self, future, key):
+        try:
+            handle = future.result()
+            if not handle.accepted:
+                raise RuntimeError('MoveIt rejected the planning request')
+            result_future = handle.get_result_async()
+            result_future.add_done_callback(lambda result: self._plan_done(result, key))
+        except Exception as exc:
+            self.in_flight = False
+            self._stop(f'Planning {key} pose failed: {exc}')
+
+    def _plan_done(self, future, key):
+        try:
+            result = future.result().result
+            if result.error_code.val != result.error_code.SUCCESS:
+                raise RuntimeError(f'MoveIt error code {result.error_code.val}')
+            trajectory = result.planned_trajectory.joint_trajectory
+            if not trajectory.points:
+                raise RuntimeError('MoveIt returned an empty trajectory')
+            self.get_logger().info(f'Planned {key} pose; executing arm trajectory')
+            self._execute_trajectory(trajectory, key)
+        except Exception as exc:
+            self.in_flight = False
+            self._stop(f'Planning {key} pose failed: {exc}')
+
+    def _execute_trajectory(self, trajectory, key):
+        goal = FollowJointTrajectory.Goal()
+        goal.trajectory = trajectory
+        send = self.arm_client.send_goal_async(goal)
+        send.add_done_callback(lambda sent: self._execution_accepted(sent, key))
+
+    def _execution_accepted(self, future, key):
+        try:
+            handle = future.result()
+            if not handle.accepted:
+                raise RuntimeError('Arm controller rejected the trajectory')
+            result = handle.get_result_async()
+            result.add_done_callback(lambda done: self._execution_done(done, key))
+        except Exception as exc:
+            self.in_flight = False
+            self._stop(f'Arm execution failed at {key}: {exc}')
+
+    def _execution_done(self, future, key):
+        self.in_flight = False
+        try:
+            result = future.result().result
+            if result.error_code != FollowJointTrajectory.Result.SUCCESSFUL:
+                raise RuntimeError(f'controller error code {result.error_code}')
+        except Exception as exc:
+            self._stop(f'Arm execution failed at {key}: {exc}')
+            return
+        self.get_logger().info(f'Reached {key}')
+        if key == 'pregrasp':
+            self.phase = 'OPEN'
+            return
+        self.phase = {'grasp': 'CLOSE', 'lift': 'DONE'}[key]
+        if self.phase == 'DONE':
+            self.get_logger().info('Cup lift trajectory completed')
+
+    def _hand(self, opening, action):
+        if not self.gripper_client.server_is_ready():
+            return
+        goal = GripperCommand.Goal()
+        goal.command.position = opening
+        goal.command.max_effort = float(self.get_parameter('gripper_max_effort').value)
+        self.in_flight = True
+        future = self.gripper_client.send_goal_async(goal)
+        future.add_done_callback(lambda result: self._hand_accepted(result, action))
+
+    def _hand_accepted(self, future, action):
+        try:
+            handle = future.result()
+            if not handle.accepted:
+                raise RuntimeError('Hand controller rejected the command')
+            result = handle.get_result_async()
+            result.add_done_callback(lambda done: self._hand_done(done, action))
+        except Exception as exc:
+            self.in_flight = False
+            self._stop(f'Gripper {action} failed: {exc}')
+
+    def _hand_done(self, future, action):
+        self.in_flight = False
+        try:
+            result = future.result().result
+            if not result.reached_goal and not result.stalled:
+                raise RuntimeError('gripper reached neither its target nor an object')
+        except Exception as exc:
+            self._stop(f'Gripper {action} failed: {exc}')
+            return
+        self.get_logger().info(f'Gripper {action} completed')
+        if action == 'open':
+            self._remove_cup_for_contact()
+        else:
+            self._attach_cup_for_planning()
+
+    def _remove_cup_for_contact(self):
+        request = ApplyPlanningScene.Request()
+        request.scene = PlanningScene()
+        request.scene.is_diff = True
+        cup = CollisionObject()
+        cup.id = 'plastic_cup'
+        cup.operation = CollisionObject.REMOVE
+        request.scene.world.collision_objects = [cup]
+        self.in_flight = True
+        future = self.scene_client.call_async(request)
+        future.add_done_callback(self._cup_removed)
+
+    def _cup_removed(self, future):
+        self.in_flight = False
+        try:
+            if not future.result().success:
+                raise RuntimeError('MoveIt did not remove the cup for finger contact')
+        except Exception as exc:
+            self._stop(f'Could not prepare cup contact planning: {exc}')
+            return
+        self.phase = 'GRASP'
+
+    def _attach_cup_for_planning(self):
+        request = ApplyPlanningScene.Request()
+        request.scene = PlanningScene()
+        request.scene.is_diff = True
+        request.scene.robot_state = RobotState()
+        request.scene.robot_state.is_diff = True
+        attached = AttachedCollisionObject()
+        attached.link_name = 'fr3_hand'
+        attached.object = self._cup_collision()
+        try:
+            transform = self.tf_buffer.lookup_transform(
+                'fr3_hand', 'fr3_link0', rclpy.time.Time())
+            self._pose_in_hand_frame(attached.object, transform.transform)
+        except Exception as exc:
+            self.in_flight = False
+            self._stop(f'Could not transform cup into hand frame: {exc}')
+            return
+        attached.object.operation = CollisionObject.ADD
+        attached.touch_links = ['fr3_hand', 'fr3_leftfinger', 'fr3_rightfinger']
+        request.scene.robot_state.attached_collision_objects = [attached]
+        self.in_flight = True
+        future = self.scene_client.call_async(request)
+        future.add_done_callback(self._cup_attached)
+
+    def _cup_attached(self, future):
+        self.in_flight = False
+        try:
+            if not future.result().success:
+                raise RuntimeError('MoveIt did not attach the cup to the hand')
+        except Exception as exc:
+            self._stop(f'Could not attach cup in planning scene: {exc}')
+            return
+        self.get_logger().info(
+            'Cup collision added to MoveIt hand; Gazebo grasp uses finger contact and friction')
+        self.phase = 'LIFT'
+
+    @staticmethod
+    def _rotate(q, vector):
+        x, y, z, w = q
+        vx, vy, vz = vector
+        tx = 2.0 * (y * vz - z * vy)
+        ty = 2.0 * (z * vx - x * vz)
+        tz = 2.0 * (x * vy - y * vx)
+        return (vx + w * tx + y * tz - z * ty,
+                vy + w * ty + z * tx - x * tz,
+                vz + w * tz + x * ty - y * tx)
+
+    @staticmethod
+    def _pose_in_hand_frame(collision, transform):
+        rotation = transform.rotation
+        inverse = [-rotation.x, -rotation.y, -rotation.z, rotation.w]
+
+        pose = collision.primitive_poses[0]
+        delta = (pose.position.x - transform.translation.x,
+                 pose.position.y - transform.translation.y,
+                 pose.position.z - transform.translation.z)
+        pose.position.x, pose.position.y, pose.position.z = CupGraspExecutor._rotate(
+            inverse, delta)
+        cup_rotation = pose.orientation
+        ax, ay, az, aw = inverse
+        bx, by, bz, bw = (cup_rotation.x, cup_rotation.y,
+                          cup_rotation.z, cup_rotation.w)
+        pose.orientation.x = aw * bx + ax * bw + ay * bz - az * by
+        pose.orientation.y = aw * by - ax * bz + ay * bw + az * bx
+        pose.orientation.z = aw * bz + ax * by - ay * bx + az * bw
+        pose.orientation.w = aw * bw - ax * bx - ay * by - az * bz
+
+    def _stop(self, message):
+        self.failed = True
+        self.get_logger().error(message)
+
+
+def main():
+    rclpy.init()
+    node = CupGraspExecutor()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

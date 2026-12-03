@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+
+import asyncio
+import math
+import threading
+import time
+
+import rclpy
+from action_msgs.msg import GoalStatus
+from control_msgs.action import FollowJointTrajectory, GripperCommand
+from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
+from rclpy.node import Node
+from std_srvs.srv import Trigger
+import zmq
+import robotiq_wire
+
+
+ARM_JOINTS = [f'fr3_joint{i}' for i in range(1, 8)]
+
+
+class RealHardwareAdapter(Node):
+    def __init__(self):
+        super().__init__('real_hardware_adapter')
+        self.declare_parameter('enable_motion', False)
+        self.declare_parameter('enable_gripper_motion', False)
+        self.declare_parameter(
+            'arm_action', '/fr3_arm_controller/follow_joint_trajectory')
+        self.declare_parameter('gripper_command_endpoint', 'tcp://*:5557')
+        self.declare_parameter('gripper_state_endpoint', 'tcp://127.0.0.1:5558')
+        self.declare_parameter('max_gripper_width', 0.085)
+        self.declare_parameter('max_gripper_effort', 30.0)
+        self.declare_parameter('gripper_open_speed', 0.05)
+        self.declare_parameter('gripper_close_speed', 0.5)
+        self.declare_parameter('gripper_state_timeout', 3.0)
+        self.declare_parameter('gripper_state_max_age', 0.5)
+        self.declare_parameter('gripper_action_timeout', 8.0)
+        self.declare_parameter('minimum_trajectory_duration', 0.05)
+
+        callback_group = ReentrantCallbackGroup()
+        self.arm_client = ActionClient(
+            self, FollowJointTrajectory,
+            self.get_parameter('arm_action').value,
+            callback_group=callback_group)
+        self.zmq_context = zmq.Context.instance()
+        self.gripper_command_socket = self.zmq_context.socket(zmq.PUB)
+        self.gripper_command_socket.setsockopt(zmq.LINGER, 0)
+        self.gripper_command_socket.bind(
+            self.get_parameter('gripper_command_endpoint').value)
+        self.gripper_state_socket = self.zmq_context.socket(zmq.SUB)
+        self.gripper_state_socket.setsockopt(zmq.LINGER, 0)
+        self.gripper_state_socket.setsockopt(zmq.SUBSCRIBE, b'')
+        self.gripper_state_socket.connect(
+            self.get_parameter('gripper_state_endpoint').value)
+        self.gripper_state_lock = threading.Lock()
+        self.gripper_action_lock = threading.Lock()
+        self.latest_gripper_state = None
+        self.arm_server = ActionServer(
+            self, FollowJointTrajectory, '/robot/execute_trajectory',
+            execute_callback=self._execute_arm,
+            goal_callback=self._arm_goal_callback,
+            cancel_callback=self._cancel_callback,
+            callback_group=callback_group)
+        self.gripper_server = ActionServer(
+            self, GripperCommand, '/robot/gripper_command',
+            execute_callback=self._execute_gripper,
+            goal_callback=self._gripper_goal_callback,
+            cancel_callback=self._gripper_cancel_callback,
+            callback_group=callback_group)
+        self.home_service = self.create_service(
+            Trigger, '/robot/gripper_home', self._home_gripper,
+            callback_group=callback_group)
+        self._downstream_goals = {}
+        self.get_logger().warning(
+            f"Real robot action adapter ready; enable_motion="
+            f"{self.get_parameter('enable_motion').value}")
+
+    def _arm_goal_callback(self, _goal_request):
+        if not self.get_parameter('enable_motion').value:
+            self.get_logger().error('Rejecting robot command: enable_motion is false')
+            return GoalResponse.REJECT
+        self.get_logger().error(
+            'Rejecting arm trajectory: factr_joint_smooth_controller adapter is not configured')
+        return GoalResponse.REJECT
+
+    def _gripper_goal_callback(self, _goal_request):
+        if not self.get_parameter('enable_gripper_motion').value:
+            self.get_logger().error('Rejecting gripper command: enable_gripper is false')
+            return GoalResponse.REJECT
+        if not self.gripper_action_lock.acquire(blocking=False):
+            self.get_logger().warning('Rejecting concurrent gripper command')
+            return GoalResponse.REJECT
+        return GoalResponse.ACCEPT
+
+    def _cancel_callback(self, goal_handle):
+        downstream = self._downstream_goals.get(self._goal_key(goal_handle))
+        if downstream is not None:
+            downstream.cancel_goal_async()
+        return CancelResponse.ACCEPT
+
+    @staticmethod
+    def _gripper_cancel_callback(_goal_handle):
+        # The published Robotiq bridge protocol has no stop/cancel message.
+        return CancelResponse.REJECT
+
+    def _home_gripper(self, _request, response):
+        if not self.get_parameter('enable_gripper_motion').value:
+            response.success = False
+            response.message = 'Gripper test is disabled while enable_gripper is false'
+            return response
+        if not self.gripper_action_lock.acquire(blocking=False):
+            response.success = False
+            response.message = 'A gripper action is already in progress'
+            return response
+        try:
+            state = self._wait_for_gripper_state(
+                float(self.get_parameter('gripper_state_timeout').value))
+        finally:
+            self.gripper_action_lock.release()
+        response.success = state is not None
+        response.message = (
+            'Robotiq bridge state is available; repository protocol has no homing action'
+            if response.success else 'No Robotiq state received from ZMQ endpoint 5558')
+        return response
+
+    def _read_gripper_state(self):
+        with self.gripper_state_lock:
+            while True:
+                try:
+                    raw = self.gripper_state_socket.recv(flags=zmq.NOBLOCK)
+                except zmq.Again:
+                    break
+                try:
+                    state = robotiq_wire.unpack_state(raw)
+                    self.latest_gripper_state = {
+                        'width': float(state.width),
+                        'is_grasped': bool(state.is_grasped),
+                    }
+                    self.latest_gripper_state_at = time.monotonic()
+                except Exception as error:
+                    self.get_logger().warning(f'Ignoring invalid Robotiq state message: {error}')
+            if self.latest_gripper_state is None:
+                return None
+            age = (time.monotonic() -
+                   getattr(self, 'latest_gripper_state_at', 0.0))
+            if age > float(self.get_parameter('gripper_state_max_age').value):
+                return None
+            return self.latest_gripper_state
+
+    def _wait_for_gripper_state(self, timeout):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            state = self._read_gripper_state()
+            if state is not None:
+                return state
+            time.sleep(0.05)
+        return None
+
+    def _send_robotiq_move(self, width, speed):
+        command = robotiq_wire.FrankaGripperMoveMessage()
+        command.width = width
+        command.speed = speed
+        self._send_robotiq_command(command)
+
+    def _send_robotiq_grasp(self, force):
+        command = robotiq_wire.FrankaGripperGraspMessage()
+        command.width = -0.01
+        command.speed = float(self.get_parameter('gripper_close_speed').value)
+        command.force = force
+        command.epsilon_inner = 0.08
+        command.epsilon_outer = 0.08
+        self._send_robotiq_command(command)
+
+    def _send_robotiq_command(self, command):
+        self.gripper_command_socket.send(robotiq_wire.pack_control(command))
+
+    @staticmethod
+    def _goal_key(goal_handle):
+        return bytes(goal_handle.goal_id.uuid)
+
+    @staticmethod
+    def _finite_values(values):
+        return all(math.isfinite(value) for value in values)
+
+    def _validate_trajectory(self, request):
+        if (request.multi_dof_trajectory.joint_names or
+                request.multi_dof_trajectory.points):
+            return 'Multi-DOF trajectories are not supported by the FR3 adapter'
+        trajectory = request.trajectory
+        if len(trajectory.joint_names) != len(ARM_JOINTS):
+            return 'Expected a trajectory for exactly seven FR3 arm joints'
+        if set(trajectory.joint_names) != set(ARM_JOINTS):
+            return 'Trajectory joint names do not match the FR3 arm'
+        if not trajectory.points:
+            return 'Trajectory contains no points'
+
+        previous_time = -1.0
+        for index, point in enumerate(trajectory.points):
+            if len(point.positions) != len(ARM_JOINTS):
+                return 'Every trajectory point must contain seven positions'
+            if point.velocities and len(point.velocities) != len(ARM_JOINTS):
+                return 'Trajectory velocity vectors must contain seven values'
+            if point.accelerations and len(point.accelerations) != len(ARM_JOINTS):
+                return 'Trajectory acceleration vectors must contain seven values'
+            if not self._finite_values(point.positions + point.velocities + point.accelerations):
+                return 'Trajectory contains a non-finite joint value'
+            point_time = point.time_from_start.sec + point.time_from_start.nanosec * 1e-9
+            if (not math.isfinite(point_time) or point_time < 0.0 or
+                    (index > 0 and point_time <= previous_time)):
+                return 'Trajectory point times must be nonnegative and increase'
+            previous_time = point_time
+        if previous_time < float(self.get_parameter('minimum_trajectory_duration').value):
+            return 'Trajectory duration is below the configured minimum'
+        return ''
+
+    async def _send_downstream(self, client, request, goal_handle, key):
+        if not client.server_is_ready():
+            raise RuntimeError('Franka hardware action server is unavailable')
+
+        def publish_feedback(feedback):
+            goal_handle.publish_feedback(feedback.feedback)
+
+        downstream = await client.send_goal_async(
+            request, feedback_callback=publish_feedback)
+        if not downstream.accepted:
+            raise RuntimeError('Franka hardware rejected the command')
+        self._downstream_goals[key] = downstream
+        try:
+            if goal_handle.is_cancel_requested:
+                await downstream.cancel_goal_async()
+            response = await downstream.get_result_async()
+            return response
+        finally:
+            self._downstream_goals.pop(key, None)
+
+    async def _execute_arm(self, goal_handle):
+        result = FollowJointTrajectory.Result()
+        key = self._goal_key(goal_handle)
+        problem = self._validate_trajectory(goal_handle.request)
+        if problem:
+            result.error_code = FollowJointTrajectory.Result.INVALID_GOAL
+            result.error_string = problem
+            goal_handle.abort()
+            return result
+
+        try:
+            response = await self._send_downstream(
+                self.arm_client, goal_handle.request, goal_handle, key)
+            result = response.result
+            if goal_handle.is_cancel_requested:
+                goal_handle.canceled()
+            elif (response.status == GoalStatus.STATUS_SUCCEEDED and
+                  result.error_code == FollowJointTrajectory.Result.SUCCESSFUL):
+                goal_handle.succeed()
+            else:
+                goal_handle.abort()
+        except Exception as error:
+            result.error_code = FollowJointTrajectory.Result.INVALID_GOAL
+            result.error_string = str(error)
+            if goal_handle.is_cancel_requested:
+                goal_handle.canceled()
+            else:
+                goal_handle.abort()
+        return result
+
+    def _execute_gripper(self, goal_handle):
+        command = goal_handle.request.command
+        width = float(command.position)
+        effort = float(command.max_effort)
+        result = GripperCommand.Result()
+        max_width = float(self.get_parameter('max_gripper_width').value)
+        max_effort = float(self.get_parameter('max_gripper_effort').value)
+        try:
+            if not math.isfinite(width) or width < 0.0 or width > max_width:
+                goal_handle.abort()
+                return result
+            if not math.isfinite(effort) or effort < 0.0 or effort > max_effort:
+                goal_handle.abort()
+                return result
+            timeout = float(self.get_parameter('gripper_action_timeout').value)
+            before = self._wait_for_gripper_state(
+                float(self.get_parameter('gripper_state_timeout').value))
+            if before is None:
+                self.get_logger().error(
+                    'Aborting gripper command: no fresh state from the Robotiq bridge')
+                goal_handle.abort()
+                return result
+            close = width < before['width'] - 0.001
+            state = before
+            if close:
+                self._send_robotiq_grasp(effort)
+            else:
+                self._send_robotiq_move(
+                    width, float(self.get_parameter('gripper_open_speed').value))
+
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if goal_handle.is_cancel_requested:
+                    result.position = state['width']
+                    result.stalled = state['is_grasped']
+                    goal_handle.canceled()
+                    return result
+                fresh_state = self._read_gripper_state()
+                if fresh_state is None:
+                    result.position = state['width']
+                    result.stalled = False
+                    goal_handle.abort()
+                    return result
+                state = fresh_state
+                result.position = state['width']
+                result.effort = effort if close and state['is_grasped'] else 0.0
+                result.stalled = close and state['is_grasped']
+                result.reached_goal = (
+                    not close and abs(state['width'] - width) <= 0.002)
+                if result.reached_goal or result.stalled:
+                    goal_handle.succeed()
+                    return result
+                time.sleep(0.05)
+            if goal_handle.is_cancel_requested:
+                goal_handle.canceled()
+            else:
+                goal_handle.abort()
+        except Exception as error:
+            self.get_logger().error(f'Robotiq command failed: {error}')
+            if 'state' in locals():
+                result.position = state['width']
+                result.stalled = bool(state['is_grasped'])
+            if goal_handle.is_cancel_requested:
+                goal_handle.canceled()
+            else:
+                goal_handle.abort()
+        finally:
+            self.gripper_action_lock.release()
+        return result
+
+    def destroy_node(self):
+        self.gripper_command_socket.close(0)
+        self.gripper_state_socket.close(0)
+        return super().destroy_node()
+
+
+def main():
+    rclpy.init()
+    node = RealHardwareAdapter()
+    executor = MultiThreadedExecutor(num_threads=4)
+    executor.add_node(node)
+    try:
+        executor.spin()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        executor.remove_node(node)
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,47 @@
+# Copy to real_robot.yaml and fill in this machine's hardware values.
+expected_ros_distro: humble
+
+robot:
+  type: fr3
+  fci_address: 192.168.0.2
+  load_franka_gripper: false
+  controllers_yaml: ''
+  motion_controller: factr_joint_smooth_controller
+  motion_controller_enabled_by_default: false
+
+gripper:
+  type: robotiq_2f85
+  bridge_script: ''
+  bridge_config: ''
+  command_endpoint: tcp://*:5557
+  state_endpoint: tcp://127.0.0.1:5558
+  maximum_width: 0.085
+  maximum_force: 30.0
+
+camera:
+  type: realsense_d435i
+  serial: ''
+  width: 640
+  height: 480
+  fps: 30
+  namespace: ''
+  name: camera
+  publish_driver_tf: false
+  publish_camera_tf: false
+  image_topic: /camera/color/image_raw
+  aligned_depth_topic: /camera/aligned_depth_to_color/image_raw
+  camera_info_topic: /camera/color/camera_info
+  optical_frame: camera_color_optical_frame
+  T_cam2base:
+    - [1.0, 0.0, 0.0, 0.0]
+    - [0.0, 1.0, 0.0, 0.0]
+    - [0.0, 0.0, 1.0, 0.0]
+    - [0.0, 0.0, 0.0, 1.0]
+  optical_quaternion: [0.0, 0.0, 0.0, 1.0]
+  handeye_median_translation_residual_mm: null
+  handeye_median_rotation_residual_deg: null
+
+workcell:
+  table_geometry: unknown
+  cup_geometry: unknown
+  tcp_and_payload: unknown

@@ -1,0 +1,23 @@
+# Colcon outputs and local recordings
+/build
+/install
+/log
+/recordings
+
+# Local Python environment created by yolo_ros during colcon build
+**/.venv/
+**/__pycache__/
+*.py[cod]
+
+# Locally downloaded model weights; publish separately with Git LFS or a release
+/*.pt
+
+# yolo_ros is a pinned third-party dependency; fetch it with vcstool
+/src/yolo_ros/
+
+# Local credentials and hardware overrides
+.env
+.env.*
+!.env.example
+*.local.yaml
+/src/grasp_simulation/config/real_robot.yaml
