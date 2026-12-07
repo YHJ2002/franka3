@@ -1,0 +1,30 @@
+{
+  "fixed": 1.0744495683011608,
+  "wrist": 0.3412335411339702,
+  "detail": {
+    "fixed": {
+      "scale": 1.0744495683011608,
+      "ratio_std": 0.06531073422685563,
+      "val_band_median_err_pct": 4.1,
+      "n_calib": 8,
+      "n_val": 8,
+      "band_mm": [
+        400.0,
+        1600.0
+      ]
+    },
+    "wrist": {
+      "scale": 0.3412335411339702,
+      "ratio_std": 0.0031344988121425298,
+      "val_band_median_err_pct": 0.42,
+      "n_calib": 8,
+      "n_val": 8,
+      "band_mm": [
+        200.0,
+        500.0
+      ]
+    }
+  },
+  "time": "2026-11-12 17:46:16",
+  "server": "vggt-omega-1b-512 @5563"
+}

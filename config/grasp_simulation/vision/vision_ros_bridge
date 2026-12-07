@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+
+import base64
+import json
+import time
+
+import cv2
+import message_filters
+import numpy as np
+import rclpy
+import zmq
+from cv_bridge import CvBridge
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import CameraInfo, Image
+from std_msgs.msg import String
+from std_srvs.srv import Trigger
+
+
+def depth_m_to_z16(depth_m):
+    valid = np.isfinite(depth_m) & (depth_m > 0)
+    return np.where(
+        valid,
+        np.clip(np.rint(depth_m * 10000.0), 0, 65535),
+        0,
+    ).astype(np.uint16)
+
+
+class VisionRosBridge(Node):
+    def __init__(self):
+        super().__init__('vision_ros_bridge')
+        self.declare_parameter('image_topic', '/camera/color/image_raw')
+        self.declare_parameter(
+            'depth_topic', '/camera/aligned_depth_to_color/image_raw')
+        self.declare_parameter('camera_info_topic', '/camera/color/camera_info')
+        self.declare_parameter('detect_server', 'tcp://127.0.0.1:5560')
+        self.declare_parameter('request_timeout_ms', 120000)
+        self.declare_parameter('debug_save_every_n', 0)
+        self.declare_parameter('continuous_cup_detection', True)
+
+        self.bridge = CvBridge()
+        self.zmq_context = zmq.Context.instance()
+        self.last_error_at = 0.0
+        self.frame_count = 0
+        self.scan_sequence = 0
+        self.pending_scan_id = None
+        self.mask_pub = self.create_publisher(Image, '/perception/cup_mask', 1)
+        self.depth_pub = self.create_publisher(Image, '/perception/depth_image', 1)
+        self.scan_status_pub = self.create_publisher(
+            String, '/perception/cup_detection_status', 10)
+        self.scan_service = self.create_service(
+            Trigger, '~/detect_cup', self._request_cup_scan)
+
+        image_sub = message_filters.Subscriber(
+            self, Image, self.get_parameter('image_topic').value,
+            qos_profile=qos_profile_sensor_data)
+        depth_sub = message_filters.Subscriber(
+            self, Image, self.get_parameter('depth_topic').value,
+            qos_profile=qos_profile_sensor_data)
+        info_sub = message_filters.Subscriber(
+            self, CameraInfo, self.get_parameter('camera_info_topic').value,
+            qos_profile=qos_profile_sensor_data)
+        self.sync = message_filters.ApproximateTimeSynchronizer(
+            [image_sub, depth_sub, info_sub], queue_size=2, slop=0.1)
+        self.sync.registerCallback(self._on_frame)
+
+    def _publish_scan_status(self, request_id, state, message):
+        self.scan_status_pub.publish(String(data=json.dumps({
+            'request_id': request_id, 'state': state, 'message': message,
+        }, ensure_ascii=False)))
+
+    def _request_cup_scan(self, _request, response):
+        if self.pending_scan_id is not None:
+            response.message = '杯子检测正在等待相机帧'
+            return response
+        self.scan_sequence += 1
+        self.pending_scan_id = self.scan_sequence
+        self._publish_scan_status(self.scan_sequence, 'queued', '等待下一帧固定相机画面')
+        response.success = True
+        response.message = str(self.scan_sequence)
+        return response
+
+    def _on_frame(self, image_msg, depth_msg, camera_info):
+        scan_id = self.pending_scan_id
+        if not self.get_parameter('continuous_cup_detection').value and scan_id is None:
+            return
+        if scan_id is not None:
+            self.pending_scan_id = None
+            self._publish_scan_status(scan_id, 'processing', '正在检测杯子')
+        try:
+            self.frame_count += 1
+            bgr = self.bridge.imgmsg_to_cv2(image_msg, desired_encoding='bgr8')
+            depth_m = self.bridge.imgmsg_to_cv2(
+                depth_msg, desired_encoding='32FC1')
+            if depth_m.shape != bgr.shape[:2]:
+                raise RuntimeError('Aligned depth and color image dimensions differ')
+            depth_z16 = depth_m_to_z16(depth_m)
+            ok, encoded = cv2.imencode(
+                '.jpg', bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+            if not ok:
+                raise RuntimeError('Could not encode camera image')
+
+            request = {
+                'camera': 'fixed',
+                'targets': ['cup'],
+                'return_masks': True,
+                'response_format': 'ros',
+                'intrinsics': [
+                    float(camera_info.k[0]), float(camera_info.k[4]),
+                    float(camera_info.k[2]), float(camera_info.k[5]),
+                ],
+                'color': base64.b64encode(encoded.tobytes()).decode('ascii'),
+                'depth': base64.b64encode(
+                    np.ascontiguousarray(depth_z16).tobytes()).decode('ascii'),
+                'depth_shape': list(depth_z16.shape),
+            }
+            debug_interval = int(self.get_parameter('debug_save_every_n').value)
+            request['save_outputs'] = (
+                debug_interval > 0 and self.frame_count % debug_interval == 0)
+            socket = self.zmq_context.socket(zmq.REQ)
+            socket.setsockopt(zmq.RCVTIMEO, int(
+                self.get_parameter('request_timeout_ms').value))
+            socket.setsockopt(zmq.SNDTIMEO, 5000)
+            socket.setsockopt(zmq.LINGER, 0)
+            socket.connect(self.get_parameter('detect_server').value)
+            try:
+                socket.send_json(request)
+                response = socket.recv_json()
+            finally:
+                socket.close(0)
+
+            if response.get('status') != 'OK':
+                raise RuntimeError(response.get('error', 'Vision server failed'))
+            detection = next((
+                item for item in response.get('detections', [])
+                if len(item) >= 5 and item[0].lower() == 'cup'
+                and item[1] is not None
+            ), None)
+            if detection is None:
+                if scan_id is not None:
+                    self._publish_scan_status(scan_id, 'not_found', '当前画面没有检测到杯子')
+                return
+
+            mask_bytes = base64.b64decode(detection[4])
+            mask = cv2.imdecode(
+                np.frombuffer(mask_bytes, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+            if mask is None or mask.shape != bgr.shape[:2]:
+                raise RuntimeError('Cup mask is missing or has an unexpected size')
+
+            depth = response['depth_mm']
+            if depth.get('encoding') != '16UC1':
+                raise RuntimeError('Vision server returned an unsupported depth encoding')
+            depth_array = np.frombuffer(
+                base64.b64decode(depth['data_b64']), dtype=np.uint16)
+            depth_array = depth_array.reshape(depth['shape'])
+            if depth_array.shape != bgr.shape[:2]:
+                raise RuntimeError('Depth image has an unexpected size')
+
+            self.mask_pub.publish(self.bridge.cv2_to_imgmsg(
+                mask, encoding='mono8', header=image_msg.header))
+            self.depth_pub.publish(self.bridge.cv2_to_imgmsg(
+                depth_array, encoding='16UC1', header=image_msg.header))
+            if scan_id is not None:
+                self._publish_scan_status(scan_id, 'detected', '杯子已检测，正在计算抓取位姿')
+        except Exception as error:
+            if scan_id is not None:
+                self._publish_scan_status(scan_id, 'error', str(error))
+            now = time.monotonic()
+            if now - self.last_error_at > 5.0:
+                self.last_error_at = now
+                self.get_logger().warning(f'Vision request failed: {error}')
+
+
+def main():
+    rclpy.init()
+    node = VisionRosBridge()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

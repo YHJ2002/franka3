@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>FR3 工作台</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="header">
+    <a href="#live" class="brand"><span class="brand-mark" aria-hidden="true">F</span>FR3 工作台</a>
+    <nav id="navigation" aria-label="工作台页面"></nav>
+  </header>
+  <main class="layout">
+    <aside class="left">
+      <h2>设备状态</h2>
+      <ul id="devices"></ul>
+      <section class="side-section danger-section global-emergency" aria-label="全局急停">
+        <button type="button" id="global-estop" class="button-danger wide" disabled>
+          全局急停
+        </button>
+        <button type="button" id="global-estop-reset" class="wide" hidden>
+          解除软件急停
+        </button>
+        <p id="global-estop-state" class="metadata" aria-live="polite"></p>
+      </section>
+      <div class="side-section">
+        <h2>末端位置</h2>
+        <div id="tcp"></div>
+      </div>
+      <section class="side-section live-log" aria-labelledby="event-log-title">
+        <div class="log-heading"><h2 id="event-log-title">运行日志</h2><button type="button" id="clear-event-log">清空</button></div>
+        <ol id="event-log" aria-live="polite" aria-relevant="additions"></ol>
+      </section>
+    </aside>
+    <section class="workspace" aria-labelledby="page-title">
+      <div class="workspace-header">
+        <div><div class="eyebrow" id="section-name"></div><h1 id="page-title"></h1></div>
+      </div>
+      <div id="stage"></div>
+      <p class="message" id="message" role="status"></p>
+    </section>
+    <aside id="inspector" class="right" aria-label="当前页面操作"></aside>
+  </main>
+</body>
+</html>

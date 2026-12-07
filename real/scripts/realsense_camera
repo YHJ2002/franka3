@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+
+import time
+
+import numpy as np
+import pyrealsense2 as rs
+import rclpy
+from rclpy.node import Node
+from sensor_msgs.msg import CameraInfo, Image
+
+
+class RealSenseCamera(Node):
+    def __init__(self):
+        super().__init__('realsense_camera')
+        self.declare_parameter('serial_no', '')
+        self.declare_parameter('color_profile', '640x480x30')
+        self.declare_parameter('frame_id', 'camera_color_optical_frame')
+        self.declare_parameter('image_topic', '/camera/color/image_raw')
+        self.declare_parameter(
+            'depth_topic', '/camera/aligned_depth_to_color/image_raw')
+        self.declare_parameter('camera_info_topic', '/camera/color/camera_info')
+
+        width, height, fps = (
+            int(value) for value in self.get_parameter('color_profile').value.split('x'))
+        self.serial = self.get_parameter('serial_no').value.strip()
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self.frame_id = self.get_parameter('frame_id').value
+
+        self.pipeline = None
+        self.camera_info = None
+        self.depth_scale_m = None
+        self.align_to_color = rs.align(rs.stream.color)
+        self.connected = False
+        self.last_connect_attempt_at = 0.0
+        self.last_connection_error_at = 0.0
+
+        self.image_pub = self.create_publisher(
+            Image, self.get_parameter('image_topic').value, 1)
+        self.depth_pub = self.create_publisher(
+            Image, self.get_parameter('depth_topic').value, 1)
+        self.camera_info_pub = self.create_publisher(
+            CameraInfo, self.get_parameter('camera_info_topic').value, 1)
+        self.timer = self.create_timer(1.0 / fps, self._publish_frame)
+        self.last_frame_error_at = 0.0
+        self._connect()
+
+    def _connect(self):
+        now = time.monotonic()
+        if now - self.last_connect_attempt_at < 2.0:
+            return False
+        self.last_connect_attempt_at = now
+        pipeline = rs.pipeline()
+        config = rs.config()
+        if self.serial:
+            config.enable_device(self.serial)
+        config.enable_stream(
+            rs.stream.color, self.width, self.height, rs.format.bgr8, self.fps)
+        config.enable_stream(
+            rs.stream.depth, self.width, self.height, rs.format.z16, self.fps)
+        try:
+            profile = pipeline.start(config)
+        except RuntimeError as error:
+            if now - self.last_connection_error_at > 5.0:
+                self.last_connection_error_at = now
+                serial = self.serial or 'any available device'
+                self.get_logger().warning(
+                    f'RealSense {serial} is unavailable; retrying connection: {error}')
+            return False
+
+        self.pipeline = pipeline
+        video_profile = profile.get_stream(rs.stream.color).as_video_stream_profile()
+        self.camera_info = self._make_camera_info(video_profile.get_intrinsics())
+        self.depth_scale_m = profile.get_device().first_depth_sensor().get_depth_scale()
+        self.connected = True
+        device = profile.get_device()
+        active_name = device.get_info(rs.camera_info.name)
+        active_serial = device.get_info(rs.camera_info.serial_number)
+        self.get_logger().info(
+            f'Publishing {active_name} (serial {active_serial}) aligned RGB-D '
+            f'{self.width}x{self.height}@{self.fps} '
+            f'in frame {self.frame_id}; depth scale={self.depth_scale_m:g} m/unit')
+        return True
+
+    def _disconnect(self):
+        pipeline = self.pipeline
+        self.pipeline = None
+        self.connected = False
+        if pipeline is not None:
+            try:
+                pipeline.stop()
+            except RuntimeError:
+                pass
+
+    def _make_camera_info(self, intrinsics):
+        info = CameraInfo()
+        info.width = intrinsics.width
+        info.height = intrinsics.height
+        info.distortion_model = 'plumb_bob'
+        info.d = [float(value) for value in intrinsics.coeffs[:5]]
+        info.k = [
+            intrinsics.fx, 0.0, intrinsics.ppx,
+            0.0, intrinsics.fy, intrinsics.ppy,
+            0.0, 0.0, 1.0,
+        ]
+        info.r = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+        info.p = [
+            intrinsics.fx, 0.0, intrinsics.ppx, 0.0,
+            0.0, intrinsics.fy, intrinsics.ppy, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+        ]
+        return info
+
+    def _publish_frame(self):
+        if not self.connected and not self._connect():
+            return
+        try:
+            frames = self.align_to_color.process(
+                self.pipeline.wait_for_frames(timeout_ms=1000))
+            color = frames.get_color_frame()
+            depth = frames.get_depth_frame()
+            if not color or not depth:
+                return
+            image_array = np.asanyarray(color.get_data())
+            depth_array = (np.asanyarray(depth.get_data()).astype(np.float32)
+                           * self.depth_scale_m)
+            image = Image()
+            image.header.stamp = self.get_clock().now().to_msg()
+            image.header.frame_id = self.frame_id
+            image.height = image_array.shape[0]
+            image.width = image_array.shape[1]
+            image.encoding = 'bgr8'
+            image.is_bigendian = 0
+            image.step = image_array.shape[1] * 3
+            image.data = image_array.tobytes()
+
+            depth_image = Image()
+            depth_image.header = image.header
+            depth_image.height = depth_array.shape[0]
+            depth_image.width = depth_array.shape[1]
+            depth_image.encoding = '32FC1'
+            depth_image.is_bigendian = 0
+            depth_image.step = depth_array.shape[1] * 4
+            depth_image.data = depth_array.tobytes()
+
+            info = CameraInfo()
+            info.header = image.header
+            info.width = self.camera_info.width
+            info.height = self.camera_info.height
+            info.distortion_model = self.camera_info.distortion_model
+            info.d = self.camera_info.d
+            info.k = self.camera_info.k
+            info.r = self.camera_info.r
+            info.p = self.camera_info.p
+            self.image_pub.publish(image)
+            self.depth_pub.publish(depth_image)
+            self.camera_info_pub.publish(info)
+        except RuntimeError as error:
+            now = time.monotonic()
+            if now - self.last_frame_error_at > 5.0:
+                self.last_frame_error_at = now
+                self.get_logger().warning(f'RealSense frame read failed: {error}')
+            self._disconnect()
+
+    def destroy_node(self):
+        self._disconnect()
+        super().destroy_node()
+
+
+def main():
+    rclpy.init()
+    node = RealSenseCamera()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

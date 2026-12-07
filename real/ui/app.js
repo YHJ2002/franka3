@@ -1,0 +1,1999 @@
+const pages = {
+  live: ['实时画面 · 点击定位', '感知', '实时定位'],
+  depth: ['模型估计 · 深度图', '感知', '深度图'],
+  cloud: ['单视角点云', '感知', '点云'],
+  multi: ['多视角重建', '感知', '多视角'],
+  motion: ['运动验证', '运动', '运动验证'],
+  detect: ['抓取点检测', '抓取任务', '抓取点检测'],
+  crucible: ['坩埚抓取', '抓取任务', '坩埚抓取'],
+  deformable: ['形变物体抓取', '抓取任务', '形变物体抓取'],
+  cup: ['抓取杯子', '抓取任务', '抓取杯子'],
+};
+
+const $ = id => document.getElementById(id);
+const baseFrame = 'fr3_link0';
+const cameraLabels = {fixed: '固定相机', wrist: '腕部相机'};
+const snapshots = new Map();
+const cameraByPage = {depth: 'fixed', cloud: 'fixed'};
+let diagnostic = false;
+let depthCaptured = false;
+let multi = null;
+const multiOptions = {cams: ['fixed', 'wrist'], stride: 1, z_min_m: 0.1, z_max_m: 2.5};
+const operations = {
+  pick: {label: '仅抓取', points: ['a']},
+  place: {label: '仅放置', points: ['b']},
+  both: {label: '抓取并放置', points: ['a', 'b']},
+};
+const pointLabels = {a: '抓取点 A', b: '放置中心 B'};
+const tasks = Object.fromEntries(
+  ['live', 'motion', 'detect', 'crucible', 'deformable', 'cup'].map(name => [
+    name, { mode: 'a', camera: 'fixed', a: null, b: null, drafts: {}, frame: null, detection: null, pickSequence: 0,
+      operation: 'both', textResult: null, locateSequence: 0, textSource: 'rs',
+      phrase: name === 'crucible' ? 'ceramic crucible' : name === 'live' ? 'the object on the table' : '' },
+  ])
+);
+let page = null;
+let status = {};
+let viewVersion = 0;
+let displayedFrame = null;
+let loadingFrame = null;
+let selectionDrag = null;
+let hoverPending = false;
+let hoverHeight = '150';
+let cloud = null;
+let panX = 0;
+let panY = 0;
+let cloudSelection = null;
+let yaw = 0.48;
+let pitch = -0.55;
+let zoom = 1;
+let eventLogCursor = 0;
+let eventLogTimer = null;
+let visionStatusTimer = null;
+let visionStatus = {};
+let pickplacePreview = null;
+let pickplacePending = false;
+let pickplaceExecuting = false;
+let lastGripperWidth = null;
+let gripperPending = false;
+let targetMotionPreview = null;
+let targetMotionPending = false;
+let cupGraspPending = false;
+let cupScanPending = false;
+let cupFormDefaultsInitialized = false;
+const cupPhases = {
+  WAIT_POSES: '待触发', SCENE: '准备 MoveIt 场景', PREGRASP: '移动到预抓取位姿',
+  OPEN: '张开夹爪', GRASP: '接近杯子', CLOSE: '闭合夹爪',
+  LIFT: '抬升杯子', RETURN: '携杯返回任务开始时的末端位置',
+  DONE: '抓杯完成', FAILED: '抓杯失败',
+};
+
+function currentCamera() {
+  return tasks[page] ? tasks[page].camera : (cameraByPage[page] || 'fixed');
+}
+
+function cameraSelector() {
+  return `<label class="field camera-select">相机<select id="page-camera">
+    <option value="fixed">固定相机</option><option value="wrist">腕部相机</option>
+  </select></label>`;
+}
+
+async function request(path, body) {
+  const response = await fetch(path, body === undefined ? {} : {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body),
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || '请求失败');
+  return result;
+}
+
+function message(content, error = false) {
+  $('message').textContent = content;
+  $('message').classList.toggle('error', error);
+}
+
+function coordinates(element, point, waiting = '等待点选') {
+  element.replaceChildren();
+  if (!point) {
+    element.textContent = waiting;
+    element.className = 'metadata';
+    return;
+  }
+  element.className = 'coords';
+  ['X', 'Y', 'Z'].forEach((axis, index) => {
+    const row = document.createElement('span');
+    const value = document.createElement('strong');
+    value.textContent = `${(point.xyz[index] * 1000).toFixed(1)} mm`;
+    row.append(axis, value);
+    element.append(row);
+  });
+  const frame = document.createElement('small');
+  frame.className = 'metadata';
+  frame.textContent = point.frame;
+  element.append(frame);
+}
+
+function targetSelect(mode) {
+  return `<label class="field target-select">画面编号<select id="target-${mode}"></select></label>`;
+}
+
+function dualCoordinates(element, result) {
+  element.replaceChildren();
+  if (!result) {
+    element.textContent = '等待画面框选';
+    element.className = 'metadata';
+    return;
+  }
+  if (result.cupFit) {
+    const row = document.createElement('div');
+    row.className = 'coordinate-result';
+    const heading = document.createElement('strong');
+    heading.textContent = '杯体拟合中心';
+    const value = document.createElement('span');
+    value.textContent = `${result.xyz.map(axis => (axis * 1000).toFixed(1)).join(' / ')} mm`;
+    row.append(heading, value);
+    element.append(row);
+    return;
+  }
+  element.className = 'dual-coordinates';
+  for (const [source, label] of [['vggt', 'VGGT 模型'], ['rs', 'RealSense 实测']]) {
+    const row = document.createElement('div');
+    row.className = 'coordinate-result';
+    const heading = document.createElement('strong');
+    heading.textContent = label;
+    const value = document.createElement('span');
+    const point = result[source];
+    value.textContent = point ? `${point.xyz.map(axis => (axis * 1000).toFixed(1)).join(' / ')} mm` :
+      source === 'vggt' ? result.model_error || '无有效深度' : '无有效深度';
+    row.append(heading, value);
+    element.append(row);
+  }
+  const delta = document.createElement('small');
+  delta.className = 'metadata';
+  delta.textContent = result.delta_mm == null ? '无法对照' : `两种深度的 XYZ 差值 ${result.delta_mm} mm`;
+  element.append(delta);
+}
+
+function sourceSelector() {
+  return `<label class="field depth-source">定位深度源<select id="text-source">
+    <option value="rs">RealSense 实测</option><option value="vggt">VGGT 模型估计</option>
+  </select></label>`;
+}
+
+function coordinateFields(mode, title, numbered) {
+  return `<section class="side-section" id="point-${mode}-section" aria-labelledby="point-${mode}-title">
+    <h2 id="point-${mode}-title">${title}</h2>
+    ${numbered ? targetSelect(mode) : ''}
+    <div class="coordinate-fields" id="point-${mode}">
+      ${['X', 'Y', 'Z'].map(axis => `<label class="field">${axis}
+        <input type="number" step="any" aria-label="${title} ${axis}（毫米）">
+      </label>`).join('')}
+    </div>
+    <div class="coordinate-comparison" id="dual-point-${mode}"></div>
+    <div class="metadata coordinate-meta"><span>${baseFrame} · mm</span><span id="point-${mode}-source"></span></div>
+  </section>`;
+}
+
+function updatePointSource(mode) {
+  const point = tasks[page][mode];
+  const source = point && !point.xyz ? '所选深度源无有效坐标' : point && (point.targetNumber ? `识别 #${point.targetNumber}` :
+    point.source === 'vggt' ? 'VGGT 框内中值' : point.source === 'rs' ? 'RealSense 框内中值' :
+      point.image_frame ? '画面点选' : point.source === 'cup-fit' ? '杯体几何拟合' : '手动输入');
+  $('point-' + mode + '-source').textContent = source || '等待输入或点选';
+}
+
+function changeTaskDepthSource(task, source) {
+  task.textSource = source;
+  for (const mode of ['a', 'b']) {
+    const current = task[mode];
+    if (!current || !current.coordinates || current.source === 'cup-fit') continue;
+    const point = current.coordinates[source];
+    task[mode] = point ? {...point, targetNumber: current.targetNumber,
+      source, coordinates: current.coordinates} : {...current, xyz: null, source};
+  }
+}
+
+function updatePointActions() {
+  if ($('check-hover')) {
+    const height = Number(hoverHeight);
+    $('check-hover').disabled = hoverPending || !status.moveit || !status.arm ||
+      !tasks.motion.a || !tasks.motion.a.xyz ||
+      !Number.isFinite(height) || height <= 0;
+  }
+}
+
+function targetMotionInputs() {
+  if (!$('target-motion-x')) return null;
+  const position = ['x', 'y', 'z'].map(axis => $('target-motion-' + axis).valueAsNumber);
+  const orientation = ['x', 'y', 'z', 'w'].map(axis => $('target-motion-q' + axis).valueAsNumber);
+  const speed = $('target-motion-speed').valueAsNumber;
+  if (![...position, ...orientation, speed].every(Number.isFinite)) return null;
+  return {position_mm: position, orientation_xyzw: orientation, speed_scale: speed};
+}
+
+function invalidateTargetMotionPreview() {
+  targetMotionPreview = null;
+  const output = $('target-motion-preview');
+  if (output) output.replaceChildren();
+  updateTargetMotionActions();
+}
+
+function updateTargetMotionActions() {
+  const plan = $('target-motion-plan');
+  if (!plan) return;
+  const inputs = targetMotionInputs();
+  const blocked = status.emergency_stop_latched || status.task_active || status.pickplace_active || status.target_motion_active;
+  $('target-motion-readiness').textContent = blocked ? '机械臂当前正在执行其他任务。' :
+    !status.arm || !status.moveit ? '等待机械臂关节状态和 MoveIt。' :
+      !inputs ? '填写目标位置、方向和速度。' : '生成轨迹预览后确认执行。';
+  plan.disabled = targetMotionPending || blocked || !status.arm || !status.moveit || !inputs;
+  $('target-motion-execute').disabled = targetMotionPending || blocked || !targetMotionPreview;
+  $('target-motion-estop').disabled = !status.target_motion_active;
+}
+
+function renderTargetMotionProgress(motion) {
+  const output = $('target-motion-progress');
+  if (!output) return;
+  if (!motion || (!motion.running && !motion.finished && !motion.error)) {
+    output.textContent = '';
+    return;
+  }
+  output.textContent = motion.running ? '机械臂正在移动到目标位姿…' :
+    motion.error ? `执行失败：${motion.error}` :
+      motion.aborted ? '目标位姿运动已急停' : `运动结束 · ${motion.finished}`;
+}
+
+async function planTargetMotion() {
+  const inputs = targetMotionInputs();
+  if (!inputs) return;
+  targetMotionPending = true;
+  updateTargetMotionActions();
+  $('target-motion-preview').textContent = '正在请求 MoveIt 规划，机械臂不会移动…';
+  try {
+    const preview = await request('/api/target-motion/preview', inputs);
+    if (JSON.stringify(targetMotionInputs()) !== JSON.stringify(inputs)) {
+      invalidateTargetMotionPreview();
+      $('target-motion-preview').textContent = '规划期间输入值发生变化，请重新规划。';
+      return;
+    }
+    targetMotionPreview = preview;
+    $('target-motion-preview').textContent =
+      `规划成功 · ${preview.points} 个关节轨迹点 · 预计 ${preview.seconds.toFixed(1)} 秒\n` +
+      `目标 TCP（${baseFrame}） ${preview.position_mm.map(v => v.toFixed(1)).join(' / ')} mm\n` +
+      `方向 XYZW ${preview.orientation_xyzw.map(v => v.toFixed(4)).join(' / ')}`;
+    message('末端目标轨迹已规划，机械臂尚未移动');
+  } catch (error) {
+    targetMotionPreview = null;
+    $('target-motion-preview').textContent = error.message;
+    message(error.message, true);
+  } finally {
+    targetMotionPending = false;
+    updateTargetMotionActions();
+  }
+}
+
+async function executeTargetMotion() {
+  if (!targetMotionPreview) return;
+  const target = targetMotionPreview.position_mm.map(v => v.toFixed(1)).join(', ');
+  if (!window.confirm(`将机械臂末端移动到 ${target} mm（${baseFrame}）。确认工作区路径安全？`)) return;
+  if (window.prompt('再次确认，输入 GO 执行已预览轨迹') !== 'GO') return;
+  targetMotionPending = true;
+  updateTargetMotionActions();
+  try {
+    await request('/api/target-motion/execute', {
+      token: targetMotionPreview.token, confirmed: true, go: 'GO',
+    });
+    targetMotionPreview = null;
+    $('target-motion-preview').textContent = '轨迹已发送，执行状态见下方。';
+    message('末端移动已启动');
+  } catch (error) {
+    message(error.message, true);
+  } finally {
+    targetMotionPending = false;
+    updateTargetMotionActions();
+  }
+}
+
+function fillCurrentTargetPose() {
+  const current = status.tcp_target;
+  if (!current) {
+    message('尚未收到有效的末端位姿或 TCP 标定', true);
+    return;
+  }
+  current.xyz.forEach((value, index) => {
+    $('target-motion-' + ['x', 'y', 'z'][index]).value = (value * 1000).toFixed(1);
+  });
+  current.orientation_xyzw.forEach((value, index) => {
+    $('target-motion-q' + ['x', 'y', 'z', 'w'][index]).value = value.toFixed(6);
+  });
+  invalidateTargetMotionPreview();
+  message('已填入当前 TCP 位姿');
+}
+
+async function stopTargetMotion() {
+  try {
+    await request('/api/pickplace/estop', {});
+    message('已请求取消当前机械臂轨迹', true);
+  } catch (error) {
+    message(error.message, true);
+  }
+}
+
+function bindPointFields(mode) {
+  const fields = [...$('point-' + mode).querySelectorAll('input')];
+  for (const field of fields) {
+    field.addEventListener('input', () => {
+      const task = tasks[page];
+      task.pickSequence++;
+      task.drafts[mode] = fields.map(input => input.value);
+      const xyz = fields.map(input => input.valueAsNumber / 1000);
+      task[mode] = xyz.every(Number.isFinite) ? {frame: baseFrame, xyz} : null;
+      updatePointSource(mode);
+      if ($('target-' + mode)) $('target-' + mode).value = '';
+      clearPointPreview();
+      overlay();
+      message('');
+    });
+  }
+}
+
+function clearPointPreview() {
+  if ($('preview-state')) $('preview-state').textContent = '';
+  if ($('hover-status')) $('hover-status').textContent = '';
+  if (page === 'motion') invalidatePickplacePreview();
+  updatePointActions();
+}
+
+function renderStatus() {
+  const selectedCamera = currentCamera();
+  const selectedCameraOnline = Boolean((status.cameras || {})[selectedCamera] ||
+    (selectedCamera === 'fixed' && status.camera));
+  const connections = {
+    [cameraLabels[selectedCamera]]: selectedCameraOnline, '杯子感知': status.detection,
+    'FR3': status.arm, 'MoveIt': status.moveit, 'Robotiq': status.gripper,
+  };
+  $('devices').replaceChildren(...Object.entries(connections).map(([name, ready]) => {
+    const item = document.createElement('li');
+    item.className = 'device';
+    const label = document.createElement('span');
+    label.className = 'device-status';
+    const dot = document.createElement('span');
+    dot.className = ready ? 'dot online' : 'dot';
+    label.append(dot, ready ? '在线' : '离线');
+    item.append(name, label);
+    return item;
+  }));
+  coordinates($('tcp'), status.tcp, '等待 FR3 状态');
+  const estop = $('global-estop');
+  const estopReset = $('global-estop-reset');
+  if (estop && estopReset) {
+    const latched = Boolean(status.emergency_stop_latched);
+    estop.disabled = latched;
+    estop.textContent = latched ? '软件急停已锁定' : '全局急停';
+    estopReset.hidden = !latched;
+    $('global-estop-state').textContent = latched ?
+      '机械臂和夹爪动作已锁定，急停请求已发送。' : '';
+  }
+  if (status.pickplace_active) pickplaceExecuting = true;
+  else if (status.pickplace && status.pickplace.finished) pickplaceExecuting = false;
+  if ($('hand-width-readout')) {
+    $('hand-width-readout').textContent = lastGripperWidth == null ? '等待动作回读' : `开口 ${lastGripperWidth.toFixed(1)} mm`;
+  }
+  if ($('joint-state')) {
+    const joints = Object.entries(status.joints || {}).sort(([a], [b]) => a.localeCompare(b));
+    $('joint-state').textContent = joints.length ?
+      joints.map(([name, angle]) => `${name.replace('fr3_', '')}  ${angle.toFixed(3)} rad`).join('\n') :
+      '等待关节状态';
+    for (const button of $('hand-controls').querySelectorAll('button')) {
+      const exactWidthAction = ['move-hand-width', 'close-hand'].includes(button.id);
+      button.disabled = Boolean(status.emergency_stop_latched) || gripperPending || !status.gripper || status.pickplace_active || status.task_active || status.target_motion_active ||
+        (exactWidthAction && !status.gripper_move);
+    }
+  }
+  updatePickPlaceActions();
+  renderPickPlaceProgress(status.pickplace);
+  updateTargetMotionActions();
+  renderTargetMotionProgress(status.target_motion);
+  updatePointActions();
+  renderCupGrasp();
+}
+
+function renderCupGrasp() {
+  const start = $('cup-grasp-start');
+  if (!start) return;
+  initializeCupPoseInputs();
+  if (status.cup_defaults && $('cup-geometry-summary')) {
+    $('cup-geometry-summary').textContent =
+      `杯高 ${status.cup_defaults.height_mm.toFixed(2)} mm · 杯口直径 ${status.cup_defaults.diameter_mm.toFixed(1)} mm`;
+  }
+  const task = status.cup_task;
+  const scan = status.cup_scan;
+  const scanButton = $('cup-scan');
+  if (scanButton) {
+    const needsReset = task && ['DONE', 'FAILED'].includes(task.phase);
+    scanButton.disabled = status.emergency_stop_latched || cupScanPending || !status.camera || status.task_active || needsReset ||
+      status.pickplace_active || Boolean(scan && ['queued', 'processing'].includes(scan.state));
+  }
+  const resetButton = $('cup-reset');
+  if (resetButton) {
+    resetButton.disabled = !status.cup_reset_ready || status.task_active ||
+      !task || !['WAIT_POSES', 'DONE', 'FAILED'].includes(task.phase);
+  }
+  $('cup-grasp-phase').textContent = task ? (task.ready ? '等待确认抓取' :
+    cupPhases[task.phase]) : '等待抓杯执行器上线';
+  const scanMessages = {
+    queued: '已请求检测，等待固定相机下一帧。',
+    processing: '正在识别杯子并计算位姿…',
+    detected: task && task.ready ? '杯子位姿已就绪，可以开始抓取。' :
+      task && task.reason ? task.reason : '已检测到杯子，正在等待抓取位姿。',
+    not_found: '当前画面没有检测到杯子，请调整物体或相机后重试。',
+    error: scan && scan.message,
+  };
+  const detail = scan && scanMessages[scan.state] || (task && (task.reason ||
+    (task.ready ? '位姿已就绪' : task.phase === 'DONE' ? '抓杯流程已结束。' : '')));
+  $('cup-grasp-detail').textContent = [
+    detail || '',
+    '夹爪目标开口是夹持请求值，实际开口由物体接触后的夹爪反馈决定。',
+  ].filter(Boolean).join(' ');
+  coordinates($('cup-grasp-point'), task && task.point, '等待杯子位姿');
+  start.disabled = status.emergency_stop_latched || cupGraspPending || !cupPoseInputValues() || !task || !task.ready || !status.arm ||
+    status.task_active || status.pickplace_active;
+}
+
+function cupPoseInputValues() {
+  if (!$('cup-grasp-x')) return null;
+  const position = ['x', 'y', 'z'].map(axis => $('cup-grasp-' + axis).valueAsNumber);
+  const orientation = ['x', 'y', 'z', 'w'].map(axis => $('cup-quaternion-' + axis).valueAsNumber);
+  const pregrasp = $('cup-pregrasp-height').valueAsNumber;
+  const lift = $('cup-lift-height').valueAsNumber;
+  const gripperWidth = $('cup-gripper-width').valueAsNumber;
+  const values = [...position, ...orientation, pregrasp, lift, gripperWidth];
+  if (!values.every(Number.isFinite)) return null;
+  return {
+    position_mm: position,
+    orientation_xyzw: orientation,
+    pregrasp_height_mm: pregrasp,
+    lift_height_mm: lift,
+    gripper_width_mm: gripperWidth,
+  };
+}
+
+function initializeCupPoseInputs() {
+  if (cupFormDefaultsInitialized || !$('cup-grasp-x') || !status.cup_defaults) return;
+  const point = tasks.cup.a && tasks.cup.a.xyz ? tasks.cup.a.xyz : null;
+  ['x', 'y', 'z'].forEach((axis, index) => {
+    $(`cup-grasp-${axis}`).value = point ? (point[index] * 1000).toFixed(1) : '';
+  });
+  ['x', 'y', 'z', 'w'].forEach((axis, index) => {
+    $(`cup-quaternion-${axis}`).value = status.cup_defaults.orientation_xyzw[index];
+  });
+  $('cup-pregrasp-height').value = status.cup_defaults.pregrasp_height_mm;
+  $('cup-lift-height').value = status.cup_defaults.lift_height_mm;
+  $('cup-gripper-width').value = status.cup_defaults.gripper_width_mm;
+  cupFormDefaultsInitialized = true;
+}
+
+function populateCupGraspPosition(point) {
+  if (!point || !point.xyz) return;
+  ['x', 'y', 'z'].forEach((axis, index) => {
+    if ($(`cup-grasp-${axis}`)) $(`cup-grasp-${axis}`).value = (point.xyz[index] * 1000).toFixed(1);
+  });
+}
+
+async function startCupGrasp(event) {
+  event.preventDefault();
+  if ($('cup-grasp-start').disabled) return;
+  const pose = cupPoseInputValues();
+  if (!pose) return;
+  if (!window.confirm('确认固定相机画面中的杯子与当前定位一致，且机械臂工作区已清空？确认后立即执行抓杯。')) return;
+  const version = viewVersion;
+  cupGraspPending = true;
+  renderCupGrasp();
+  try {
+    const result = await request('/api/cup-grasp/start', {
+      target: $('cup-target').value,
+      return_to_start: $('cup-return-to-start').checked,
+      ...pose,
+    });
+    if (version === viewVersion) message(result.message);
+  } catch (error) {
+    if (version === viewVersion) message(error.message, true);
+  } finally {
+    cupGraspPending = false;
+    renderCupGrasp();
+  }
+}
+
+async function resetCupGrasp() {
+  const button = $('cup-reset');
+  if (!button || button.disabled) return;
+  button.disabled = true;
+  try {
+    const result = await request('/api/cup-grasp/reset', {});
+    tasks.cup.a = null;
+    tasks.cup.detection = null;
+    message(result.message);
+    cupFormDefaultsInitialized = false;
+    for (const axis of ['x', 'y', 'z']) $(`cup-grasp-${axis}`).value = '';
+  } catch (error) {
+    message(error.message, true);
+  } finally {
+    renderCupGrasp();
+  }
+}
+
+function changePageCamera(camera) {
+  if (!Object.prototype.hasOwnProperty.call(cameraLabels, camera)) return;
+  const task = tasks[page];
+  if (!task || task.camera === camera) return;
+  task.camera = camera;
+  task.pickSequence++;
+  task.locateSequence++;
+  Object.assign(task, {frame: null, textResult: null, detection: null, a: null, b: null, drafts: {}});
+  displayedFrame = null;
+  loadingFrame = null;
+  if ($('text-state')) $('text-state').textContent = '';
+  $('camera-empty').textContent = `等待${cameraLabels[camera]}彩色图、深度和内参`;
+  $('camera-image').alt = `${cameraLabels[camera]}画面`;
+  renderPoints();
+  refreshFrame();
+  message(`${cameraLabels[camera]}已选择，旧点位已清除`);
+}
+
+function copyLivePointToMotion(mode) {
+  const point = tasks.live.a;
+  if (!point || !point.xyz) {
+    message('先在实时定位页检测或点选一个有效目标坐标', true);
+    return;
+  }
+  tasks.motion[mode] = {...point};
+  tasks.motion.camera = point.camera || tasks.live.camera;
+  delete tasks.motion.drafts[mode];
+  tasks.motion.pickSequence++;
+  invalidatePickplacePreview();
+  location.hash = '#motion';
+  setTimeout(() => message(`${pointLabels[mode]}已从实时定位结果带入`), 0);
+}
+
+function invalidatePickplacePreview() {
+  pickplacePreview = null;
+  if ($('pickplace-preview-output')) $('pickplace-preview-output').replaceChildren();
+  updatePickPlaceActions();
+}
+
+function pickPlaceInputs() {
+  const a = tasks.motion.a;
+  const b = tasks.motion.b;
+  if (!a || !a.xyz || !b || !b.xyz) return null;
+  const graspZ = $('pick-grasp-z').valueAsNumber;
+  const liftZ = $('pick-lift-z').valueAsNumber;
+  const placeZ = $('pick-place-z').valueAsNumber;
+  const speed = $('pick-speed').valueAsNumber;
+  const force = $('pick-force').valueAsNumber;
+  const values = [graspZ, liftZ, placeZ, speed, force];
+  if (!values.every(Number.isFinite)) return null;
+  return {
+    a_mm: a.xyz.map(value => value * 1000),
+    b_mm: b.xyz.map(value => value * 1000),
+    grasp_z_mm: graspZ, lift_z_mm: liftZ, place_z_mm: placeZ,
+    speed_scale: speed, grip_force_n: force,
+  };
+}
+
+function updatePickPlaceActions() {
+  if (!$('pickplace-plan')) return;
+  const values = pickPlaceInputs();
+  const readiness = $('pickplace-readiness');
+  if (readiness) {
+    if (status.task_active) readiness.textContent = '杯子抓取流程占用机械臂。';
+    else if (status.pickplace_active) readiness.textContent = 'A→B 抓放正在运行。';
+    else if (!status.arm || !status.moveit || !status.gripper || !status.gripper_move) {
+      readiness.textContent = '等待机械臂、MoveIt 和夹爪动作接口在线。';
+    } else if (!values) readiness.textContent = '填写 A/B 坐标和三个绝对 Z 高度后生成规划。';
+    else readiness.textContent = '规划仅生成轨迹，不会移动机械臂。';
+  }
+  $('pickplace-plan').disabled = status.emergency_stop_latched || pickplacePending || !values || !status.arm || !status.moveit ||
+    !status.gripper || !status.gripper_move || status.task_active || status.pickplace_active;
+  $('pickplace-execute').disabled = pickplacePending || !pickplacePreview ||
+    !status.arm || !status.moveit || status.pickplace_active || status.task_active || status.emergency_stop_latched;
+  $('pickplace-estop').disabled = !status.pickplace_active && !pickplaceExecuting;
+}
+
+function renderPickPlacePreview(data) {
+  pickplacePreview = data;
+  const output = $('pickplace-preview-output');
+  output.replaceChildren();
+  const summary = document.createElement('p');
+  summary.className = 'metadata';
+  summary.textContent = `已按当前夹爪姿态生成 MoveIt 轨迹 · 预计末端坐标系 ${baseFrame} · ${data.phases.filter(phase => phase.kind === 'arm').length} 段路径`;
+  output.append(summary);
+  for (const phase of data.phases) {
+    const row = document.createElement('div');
+    row.className = 'phase-row';
+    const name = document.createElement('span');
+    name.textContent = phase.name;
+    const detail = document.createElement('span');
+    detail.textContent = phase.target_mm ?
+      `${phase.target_mm.map(value => value.toFixed(0)).join(' / ')} mm · ${phase.points} 点 · ${phase.seconds.toFixed(1)} s` :
+      '夹爪动作';
+    row.append(name, detail);
+    output.append(row);
+  }
+  const approach = document.createElement('p');
+  approach.className = 'metadata';
+  approach.textContent = `预览关节起点检查有效 · 起始 TCP [${data.current_tcp_mm.map(value => value.toFixed(1)).join(', ')}] mm · 预览有效期 180 秒`;
+  output.append(approach);
+  updatePickPlaceActions();
+}
+
+function renderPickPlaceProgress(progress) {
+  if (!$('pickplace-progress')) return;
+  const output = $('pickplace-progress');
+  if (!progress || !progress.phases || !progress.phases.length) {
+    output.textContent = '';
+    return;
+  }
+  output.replaceChildren();
+  for (const phase of progress.phases) {
+    const row = document.createElement('div');
+    row.className = 'phase-row';
+    const name = document.createElement('span');
+    name.textContent = phase.name;
+    const state = document.createElement('span');
+    state.textContent = phase.status;
+    row.append(name, state);
+    output.append(row);
+  }
+  if (progress.error) {
+    const error = document.createElement('p');
+    error.className = 'metadata error';
+    error.textContent = progress.error;
+    output.append(error);
+  } else if (!progress.running) {
+    const final = document.createElement('p');
+    final.className = 'metadata';
+    final.textContent = progress.aborted ? '任务已中止' : '任务阶段已完成';
+    output.append(final);
+  }
+}
+
+async function planPickPlace() {
+  const values = pickPlaceInputs();
+  if (!values) {
+    message('请先准备 A/B 坐标和抓取、抬升、放置 Z 高度', true);
+    return;
+  }
+  if (values.grasp_z_mm >= values.lift_z_mm || values.place_z_mm >= values.lift_z_mm) {
+    message('抬升 Z 必须高于抓取和放置 Z', true);
+    return;
+  }
+  const version = viewVersion;
+  const signature = JSON.stringify(values);
+  pickplacePending = true;
+  updatePickPlaceActions();
+  $('pickplace-preview-output').textContent = '正在按当前姿态逐阶段调用 MoveIt 规划，机械臂不会移动…';
+  try {
+    const data = await request('/api/pickplace/preview', values);
+    if (version !== viewVersion) return;
+    if (JSON.stringify(pickPlaceInputs()) !== signature) {
+      $('pickplace-preview-output').textContent = '规划期间参数已变化，请重新生成预览。';
+      return;
+    }
+    renderPickPlacePreview(data);
+    message('分阶段轨迹预览已生成');
+  } catch (error) {
+    if (version === viewVersion) {
+      invalidatePickplacePreview();
+      $('pickplace-preview-output').textContent = error.message;
+      message(error.message, true);
+    }
+  } finally {
+    pickplacePending = false;
+    if (version === viewVersion) updatePickPlaceActions();
+  }
+}
+
+async function executePickPlace() {
+  if (!pickplacePreview) return;
+  const values = pickPlaceInputs();
+  if (!values) return;
+  const summary = `将执行 ${pickplacePreview.phases.length} 个阶段。抓取 A [${values.a_mm.map(v => v.toFixed(1)).join(', ')}] mm，放置 B [${values.b_mm.map(v => v.toFixed(1)).join(', ')}] mm。`;
+  if (!window.confirm(`${summary}\n\n这是实际机械臂动作。请确认夹爪姿态、坐标和工作区路径已核对。继续第一步确认？`)) return;
+  if (!window.confirm('第二次确认：现场人员、工件和机械臂周边已清空，且你已核对所有分阶段目标？')) return;
+  if (window.prompt('输入 GO 启动已预览的轨迹') !== 'GO') return;
+  pickplacePending = true;
+  pickplaceExecuting = true;
+  updatePickPlaceActions();
+  try {
+    await request('/api/pickplace/execute', {token: pickplacePreview.token, confirmed: true, go: 'GO'});
+    pickplacePreview = null;
+    message('A→B 抓放已启动，可在此查看阶段状态；需要中止时按急停');
+  } catch (error) {
+    pickplaceExecuting = false;
+    message(error.message, true);
+  } finally {
+    pickplacePending = false;
+    updatePickPlaceActions();
+  }
+}
+
+async function emergencyStopPickPlace() {
+  try {
+    await request('/api/pickplace/estop', {});
+    message('软件急停已发送，机械臂轨迹正在取消，夹爪停止请求已发出', true);
+  } catch (error) {
+    message(error.message, true);
+  }
+}
+
+async function emergencyStopAll() {
+  status.emergency_stop_latched = true;
+  pickplaceAbortUi();
+  renderStatus();
+  try {
+    const result = await request('/api/emergency-stop', {});
+    message(`全局急停请求已发送：${result.message}`, true);
+  } catch (error) {
+    message(`急停请求未确认：${error.message}`, true);
+  } finally {
+    renderStatus();
+  }
+}
+
+function pickplaceAbortUi() {
+  pickplacePreview = null;
+  targetMotionPreview = null;
+  pickplaceExecuting = false;
+  pickplacePending = false;
+  targetMotionPending = false;
+  gripperPending = false;
+}
+
+async function resetEmergencyStop() {
+  if (!window.confirm('确认解除软件急停锁定？请先确认机械臂和夹爪已停止且周围安全。')) return;
+  try {
+    const result = await request('/api/emergency-stop/reset', {});
+    status.emergency_stop_latched = false;
+    message(`软件急停锁定已解除：${result.message}`);
+  } catch (error) {
+    message(error.message, true);
+  } finally {
+    renderStatus();
+  }
+}
+
+async function refreshEventLog() {
+  if (!$('event-log')) return;
+  try {
+    const result = await request(`/api/logs?after=${eventLogCursor}`);
+    const list = $('event-log');
+    for (const entry of result.entries) {
+      const row = document.createElement('li');
+      row.className = entry.level.toLowerCase();
+      const timeNode = document.createElement('span');
+      timeNode.className = 'log-time';
+      timeNode.textContent = entry.time;
+      const sourceNode = document.createElement('span');
+      sourceNode.className = 'log-source';
+      sourceNode.textContent = entry.source;
+      const messageNode = document.createElement('span');
+      messageNode.textContent = entry.message;
+      row.append(timeNode, sourceNode, messageNode);
+      list.append(row);
+      eventLogCursor = Math.max(eventLogCursor, entry.id);
+    }
+    while (list.children.length > 300) list.firstElementChild.remove();
+    if (result.entries.length) list.scrollTop = list.scrollHeight;
+  } catch {
+    // Keep the last visible log entries while the ROS console is reconnecting.
+  }
+}
+
+async function pollVisionStatus() {
+  if (!$('vision-state')) return;
+  try {
+    visionStatus = await request('/api/vision/status');
+    $('vision-state').textContent = visionStatus.running ?
+      (visionStatus.owner === '工作台' ? '在线 · 工作台启动' : '在线 · franka3 ROS launch 管理') :
+      visionStatus.starting ? '启动中 · 模型正在加载' : '离线';
+    $('vision-state').classList.toggle('online', Boolean(visionStatus.running));
+    $('vision-stop').disabled = !visionStatus.managed;
+    $('vision-start').disabled = Boolean(visionStatus.running || visionStatus.starting);
+  } catch (error) {
+    $('vision-state').textContent = error.message;
+    $('vision-stop').disabled = true;
+    $('vision-start').disabled = false;
+  }
+}
+
+async function manageVisionService(action) {
+  const confirmation = action === 'start' ?
+    '启动 GroundingDINO/SAM2 检测服务会加载模型并占用 GPU。继续？' :
+    '停止检测服务也会停止杯子掩码和杯子位姿感知。继续？';
+  if (!window.confirm(confirmation)) return;
+  try {
+    $('vision-state').textContent = action === 'start' ? '正在启动并加载模型…' : '正在停止…';
+    await request('/api/vision/service', {action});
+    await pollVisionStatus();
+  } catch (error) {
+    $('vision-state').textContent = error.message;
+    message(error.message, true);
+  }
+}
+
+function mount() {
+  const hash = location.hash.slice(1);
+  const next = Object.prototype.hasOwnProperty.call(pages, hash) ? hash : 'live';
+  if (page === next) return;
+  page = next;
+  viewVersion++;
+  displayedFrame = null;
+  loadingFrame = null;
+  const [title, group] = pages[page];
+  $('section-name').textContent = group;
+  $('page-title').textContent = title;
+  for (const link of $('navigation').children) {
+    if (link.hash === '#' + page) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  }
+  $('inspector').innerHTML = '';
+  message('');
+
+  if (page === 'depth') {
+    mountSnapshotPage(false);
+    return;
+  }
+  if (page === 'cloud') {
+    mountSnapshotPage(true);
+    return;
+  }
+  if (page === 'multi') {
+    mountMultiPage();
+    return;
+  }
+
+  $('stage').innerHTML = '<div class="viewer"><div class="empty" id="camera-empty">等待固定相机彩色图、深度和内参</div><div class="frame" id="frame-wrap" hidden><img id="camera-image" alt="固定相机画面"><canvas class="pick" id="overlay" aria-label="在画面点选位置"></canvas></div></div>';
+  if (page === 'cup') {
+    $('overlay').classList.remove('pick');
+    $('overlay').setAttribute('aria-label', '杯子检测标注');
+    $('inspector').innerHTML = `
+      <form id="cup-grasp-form">
+        <label class="field">抓取目标<input id="cup-target" value="cup" readonly></label>
+        <p class="metadata" id="cup-geometry-summary"></p>
+        <section class="side-section">
+          <h2>杯子检测位姿</h2>
+          <div id="cup-grasp-point"></div>
+          <div class="button-row">
+            <button type="button" id="cup-scan" class="primary">识别杯子</button>
+            <button type="button" id="cup-live">返回实时画面</button>
+          </div>
+        </section>
+        <section class="side-section">
+          <h2>抓取目标位姿输入 · fr3_link0 · mm</h2>
+          <div class="coordinate-fields" id="cup-position-inputs">
+            ${['x', 'y', 'z'].map(axis => `<label class="field">${axis.toUpperCase()}
+              <input type="number" step="any" id="cup-grasp-${axis}" required></label>`).join('')}
+          </div>
+          <label class="field text-hint">夹爪方向四元数 XYZW
+            <div class="quaternion-fields">
+              ${['x', 'y', 'z', 'w'].map(axis => `<input type="number" step="any"
+                id="cup-quaternion-${axis}" aria-label="四元数 ${axis.toUpperCase()}" required>`).join('')}
+            </div>
+          </label>
+          <div class="coordinate-fields text-hint">
+            <label class="field">预抓取离杯口（mm）<input type="number" id="cup-pregrasp-height" min="1" max="1000" step="any" required></label>
+            <label class="field">抓取后抬升（mm）<input type="number" id="cup-lift-height" min="1" max="1000" step="any" required></label>
+            <label class="field">夹爪目标开口（mm）<input type="number" id="cup-gripper-width" min="1" max="85" step="any" required></label>
+          </div>
+        </section>
+        <section class="side-section" aria-live="polite">
+          <h2 id="cup-grasp-phase">等待抓杯执行器上线</h2>
+          <p class="metadata" id="cup-grasp-detail"></p>
+        </section>
+        <label class="field check-field"><input type="checkbox" id="cup-return-to-start">
+          抓取并携杯返回任务开始时的末端位置</label>
+        <div class="button-row">
+          <button type="submit" id="cup-grasp-start" class="primary" disabled>抓取杯子</button>
+          <button type="button" id="cup-reset" disabled>复位抓杯任务</button>
+        </div>
+      </form>`;
+    $('cup-grasp-form').onsubmit = startCupGrasp;
+    cupFormDefaultsInitialized = false;
+    for (const input of $('cup-grasp-form').querySelectorAll('input[type="number"]')) {
+      input.addEventListener('input', renderCupGrasp);
+    }
+    $('cup-scan').onclick = readDetection;
+    $('cup-reset').onclick = resetCupGrasp;
+    $('cup-live').onclick = () => {
+      const task = tasks.cup;
+      task.pickSequence++;
+      task.frame = task.detection = task.a = null;
+      refreshFrame();
+      message('');
+    };
+    clearInterval(visionStatusTimer);
+    visionStatusTimer = null;
+    renderStatus();
+    refreshFrame();
+    return;
+  }
+  $('overlay').onpointerdown = beginPick;
+  $('overlay').onpointermove = updatePick;
+  $('overlay').onpointerup = finishPick;
+  $('overlay').onpointercancel = cancelPick;
+  const placement = page === 'crucible' || page === 'deformable';
+  const motion = page === 'motion';
+  const detection = page === 'detect';
+  const textLocation = page === 'live' || placement;
+  const titleForA = page === 'live' ? '定位坐标' : motion ? pointLabels.a : pointLabels.a;
+  $('inspector').innerHTML = `
+    ${page === 'live' || motion || placement ? cameraSelector() : '<div class="metadata">固定相机</div>'}
+    <div class="button-row"><button id="live-frame">清除点位并恢复实时</button>
+      ${detection ? '<button id="read-detection" class="primary">识别杯子</button>' : ''}</div>
+    ${placement ? `<div class="side-section">
+      <label class="field">画面点击用途<select id="pick-mode"></select></label>
+    </div>` : ''}
+    ${textLocation ? `<form id="text-form" class="side-section">
+      <h2>文本定位</h2>
+      <label class="field">目标描述<input id="target-phrase" type="text" maxlength="200" required
+        placeholder="例如 cup, bottle, red object"></label>
+      ${sourceSelector()}
+      <p class="metadata text-hint">输入自然语言目标描述。检测结果按画面从左到右编号。</p>
+      <button type="submit" class="primary wide" id="locate-text">一键检测</button>
+      <p class="metadata" id="text-state" role="status"></p>
+      ${page === 'live' ? targetSelect('a') : ''}
+      ${page === 'live' ? `<div class="button-row"><button type="button" id="live-set-a">将选择设为抓取点 A</button>
+        <button type="button" id="live-set-b">将选择设为放置点 B</button></div>` : ''}
+    </form>` : ''}
+    ${page === 'live' ? `<section class="side-section" aria-labelledby="vision-service-title">
+      <h2 id="vision-service-title">检测服务</h2>
+      <div class="service-controls"><button type="button" id="vision-start">启动服务</button>
+        <button type="button" id="vision-stop">停止服务</button></div>
+      <p class="metadata service-state" id="vision-state">检查服务状态…</p>
+      <p class="metadata service-note">停止检测服务会同时停止杯子掩码感知。若服务由 ROS launch 启动，工作台不会直接终止该进程。</p>
+    </section>` : ''}
+    ${detection ? `<div class="side-section"><label class="field">抓取点来源<select id="candidate-list"></select></label>
+      ${sourceSelector()}<div class="side-section"><h2>定位坐标对照</h2><div id="detection-coordinates"></div></div></div>` : ''}
+    ${!textLocation && !detection && motion ? sourceSelector() : ''}
+    ${motion ? `<section class="side-section"><label class="field">画面点击用途<select id="motion-pick-mode">
+        <option value="a">设置抓取点 A</option><option value="b">设置放置点 B</option>
+      </select></label></section>
+      ${coordinateFields('a', pointLabels.a, false)}${coordinateFields('b', pointLabels.b, false)}` :
+      placement ? coordinateFields('a', titleForA, true) :
+      `<div class="side-section"><h2>${titleForA}</h2><div id="point-a"></div>${page === 'live' ? '<div id="dual-point-a"></div>' : ''}</div>`}
+    ${placement ? `${coordinateFields('b', pointLabels.b, true)}
+      <section class="side-section" aria-labelledby="task-preview-title">
+        <h2 id="task-preview-title">任务点位预览</h2>
+        <p class="metadata">抓放轨迹与执行待接入。</p>
+        <p class="metadata" id="preview-state" role="status"></p>
+        <div id="task-modes" class="button-row task-mode-buttons" role="group" aria-label="任务模式">
+          ${Object.entries(operations).map(([key, op]) => `<button type="button" value="${key}">${op.label}</button>`).join('')}
+        </div>
+      </section>` : ''}
+    ${motion ? `<section class="side-section"><h2>悬停验证</h2>
+      <label class="field">悬停高度（mm）<input type="number" id="hover-height" step="any"></label>
+      <button id="check-hover" class="wide primary" disabled>规划悬停预览</button>
+      <p class="metadata" id="hover-status" role="status"></p></section>
+      <section class="side-section" id="target-motion-section">
+        <h2>移动末端到指定位姿</h2>
+        <p class="metadata">输入相对 ${baseFrame} 的 TCP 目标位置和方向。先规划预览，再双确认执行。</p>
+        <div class="coordinate-fields">
+          ${['x', 'y', 'z'].map(axis => `<label class="field">${axis.toUpperCase()}（mm）
+            <input type="number" step="any" id="target-motion-${axis}"></label>`).join('')}
+        </div>
+        <label class="field text-hint">方向四元数 XYZW
+          <div class="quaternion-fields">
+            ${['x', 'y', 'z', 'w'].map(axis => `<input type="number" step="any"
+              id="target-motion-q${axis}" aria-label="目标四元数 ${axis.toUpperCase()}" value="${axis === 'w' ? 1 : 0}">`).join('')}
+          </div>
+        </label>
+        <label class="field text-hint">速度比例（0.03–0.25）
+          <input type="number" id="target-motion-speed" min="0.03" max="0.25" step="0.01" value="0.10">
+        </label>
+        <div class="pickplace-actions">
+          <button type="button" id="target-motion-current">填入当前末端位姿</button>
+          <button type="button" id="target-motion-plan">规划并预览</button>
+          <button type="button" id="target-motion-estop" class="button-danger" disabled>急停当前运动</button>
+          <button type="button" id="target-motion-execute" class="primary wide" disabled>双确认执行</button>
+        </div>
+        <p id="target-motion-readiness" class="metadata service-state"></p>
+        <div id="target-motion-preview" class="metadata" aria-live="polite"></div>
+        <div id="target-motion-progress" class="metadata" aria-live="polite"></div>
+      </section>
+      <section class="side-section" id="hand-controls"><h2>夹爪控制</h2>
+        <div class="gripper-control-grid">
+          <label class="field">目标开口（mm）<input type="number" id="gripper-width" min="0" max="85" step="1" value="40"></label>
+          <label class="field">夹持力（N）<input type="number" id="gripper-force" min="1" max="30" step="1" value="20"></label>
+          <button id="move-hand-width" disabled>移动到开口</button>
+        </div>
+        <div class="button-row text-hint">
+          <button id="open-hand" disabled>全开 85 mm</button>
+          <button id="close-hand" disabled>一键闭合</button>
+          <button id="clamp-hand" class="primary" disabled>夹紧</button>
+        </div>
+        <p class="gripper-readout" id="hand-width-readout">等待动作回读</p>
+      </section>
+      <section class="side-section danger-section" aria-labelledby="pickplace-title">
+        <h2 id="pickplace-title">抓放 A→B（分阶段 · 双确认 · 可急停）</h2>
+        <p class="metadata">按当前末端姿态规划纯平移路径。A/B 的 Z 是表面参考值，抓取、抬升和放置的绝对基座 Z 需单独填写。请先确认夹爪朝向、路径和工作区无障碍。</p>
+        <p id="pickplace-readiness" class="metadata service-state"></p>
+        <div class="coordinate-fields pickplace-z-fields">
+          <label class="field">抓取 Z（mm）<input type="number" id="pick-grasp-z" step="any"></label>
+          <label class="field">抬升 Z（mm）<input type="number" id="pick-lift-z" step="any"></label>
+          <label class="field">放置 Z（mm）<input type="number" id="pick-place-z" step="any"></label>
+        </div>
+        <label class="field text-hint">抓取夹持力（N）<input type="number" id="pick-force" min="1" max="30" step="1" value="20"></label>
+        <label class="field text-hint">关节轨迹速度比例（0.03–0.25）<input type="number" id="pick-speed" min="0.03" max="0.25" step="0.01" value="0.10"></label>
+        <div class="pickplace-actions">
+          <button type="button" id="pickplace-plan">① 规划并预览</button>
+          <button type="button" id="pickplace-estop" class="button-danger">急停当前 A→B</button>
+          <button type="button" id="pickplace-execute" class="primary wide" disabled>② 执行抓放</button>
+        </div>
+        <div id="pickplace-preview-output" class="metadata" aria-live="polite"></div>
+        <div id="pickplace-progress" class="metadata" aria-live="polite"></div>
+        <p class="metadata">软件急停会取消当前机械臂轨迹并发送 Robotiq 停止请求，现场实体急停仍可直接使用。</p>
+      </section>
+      <div class="side-section"><h2>关节角</h2><pre class="metadata" id="joint-state"></pre></div>` : ''}`;
+  $('live-frame').onclick = () => {
+    const task = tasks[page];
+    task.pickSequence++;
+    task.locateSequence++;
+    Object.assign(task, {frame: null, detection: null, textResult: null, a: null, b: null, drafts: {}});
+    if ($('text-state')) $('text-state').textContent = '';
+    renderPoints();
+    overlay();
+    refreshFrame();
+    message('已恢复实时画面并清除点位');
+  };
+  if ($('page-camera')) {
+    $('page-camera').value = currentCamera();
+    $('page-camera').onchange = event => changePageCamera(event.target.value);
+  }
+  if (page === 'live') {
+    $('live-set-a').onclick = () => copyLivePointToMotion('a');
+    $('live-set-b').onclick = () => copyLivePointToMotion('b');
+    $('vision-start').onclick = () => manageVisionService('start');
+    $('vision-stop').onclick = () => manageVisionService('stop');
+    pollVisionStatus();
+    if (!visionStatusTimer) visionStatusTimer = setInterval(pollVisionStatus, 4000);
+  } else if (visionStatusTimer) {
+    clearInterval(visionStatusTimer);
+    visionStatusTimer = null;
+  }
+  if (detection) {
+    $('read-detection').onclick = readDetection;
+    $('candidate-list').onchange = event => {
+      const task = tasks.detect;
+      task.pickSequence++;
+      task.a = event.target.value === 'cup' ? {...task.detection.point,
+        source: 'cup-fit', coordinates: {cupFit: true, xyz: task.detection.point.xyz}} : null;
+      renderPoints();
+      overlay();
+    };
+  }
+  if (textLocation) {
+    $('target-phrase').value = tasks[page].phrase;
+    $('target-phrase').oninput = event => { tasks[page].phrase = event.target.value; };
+    $('text-source').value = tasks[page].textSource;
+    $('text-source').onchange = event => {
+      const task = tasks[page];
+      changeTaskDepthSource(task, event.target.value);
+      renderPoints();
+      overlay();
+    };
+    $('text-form').onsubmit = locateText;
+    if ($('target-a')) $('target-a').onchange = () => selectTarget('a');
+    updateTextStatus();
+  }
+  if (motion || detection) {
+    $('text-source').value = tasks[page].textSource;
+    $('text-source').onchange = event => {
+      changeTaskDepthSource(tasks[page], event.target.value);
+      renderPoints();
+      overlay();
+    };
+  }
+  if (motion || placement) bindPointFields('a');
+  if (motion) {
+    bindPointFields('b');
+    $('motion-pick-mode').value = tasks.motion.mode;
+    $('motion-pick-mode').onchange = event => {
+      tasks.motion.mode = event.target.value;
+      message(event.target.value === 'b' ? '点击画面设置放置点 B' : '点击画面设置抓取点 A');
+    };
+  }
+  if (placement) {
+    for (const button of $('task-modes').querySelectorAll('button')) {
+      button.onclick = () => {
+        const task = tasks[page];
+        if (task.operation !== button.value) {
+          task.operation = button.value;
+          task.pickSequence++;
+          renderOperation();
+          overlay();
+        }
+        message('');
+        previewTask();
+      };
+    }
+    $('pick-mode').onchange = event => {
+      tasks[page].mode = event.target.value;
+      message(event.target.value === 'b' ? '点击希望放置物体的中心' : '点击目标的抓取点');
+    };
+    bindPointFields('b');
+    $('target-b').onchange = () => selectTarget('b');
+    renderOperation();
+  }
+  if (motion) {
+    $('hover-height').value = hoverHeight;
+    $('hover-height').oninput = event => {
+      hoverHeight = event.target.value;
+      clearPointPreview();
+    };
+    $('check-hover').onclick = previewHover;
+    for (const input of $('target-motion-section').querySelectorAll('input')) {
+      input.addEventListener('input', invalidateTargetMotionPreview);
+    }
+    $('target-motion-current').onclick = fillCurrentTargetPose;
+    $('target-motion-plan').onclick = planTargetMotion;
+    $('target-motion-execute').onclick = executeTargetMotion;
+    $('target-motion-estop').onclick = stopTargetMotion;
+    $('open-hand').onclick = () => commandHand('open', '张开');
+    $('close-hand').onclick = () => commandHand('width', '闭合到 0 mm', 0);
+    $('clamp-hand').onclick = () => commandHand('clamp', '夹紧', null, $('gripper-force').valueAsNumber);
+    $('move-hand-width').onclick = () => commandHand(
+      'width', '移动到指定开口', $('gripper-width').valueAsNumber);
+    for (const id of ['pick-grasp-z', 'pick-lift-z', 'pick-place-z', 'pick-force', 'pick-speed']) {
+      $(id).addEventListener('input', invalidatePickplacePreview);
+    }
+    for (const mode of ['a', 'b']) {
+      for (const field of $('point-' + mode).querySelectorAll('input')) {
+        field.addEventListener('input', invalidatePickplacePreview);
+      }
+    }
+    $('pickplace-plan').onclick = planPickPlace;
+    $('pickplace-execute').onclick = executePickPlace;
+    $('pickplace-estop').onclick = emergencyStopPickPlace;
+    renderPickPlaceProgress(status.pickplace);
+  }
+  renderPoints();
+  renderStatus();
+  refreshFrame();
+}
+
+function renderOperation() {
+  const task = tasks[page];
+  const {points} = operations[task.operation];
+  for (const button of $('task-modes').querySelectorAll('button')) {
+    button.setAttribute('aria-pressed', String(button.value === task.operation));
+  }
+  for (const mode of ['a', 'b']) $('point-' + mode + '-section').hidden = !points.includes(mode);
+  if (!points.includes(task.mode)) task.mode = points[0];
+  const selector = $('pick-mode');
+  selector.replaceChildren(...points.map(mode => new Option(pointLabels[mode], mode)));
+  selector.value = task.mode;
+}
+
+function previewTask() {
+  const task = tasks[page];
+  const {label, points} = operations[task.operation];
+  const missing = points.filter(mode => !task[mode] || !task[mode].xyz);
+  const output = $('preview-state');
+  if (missing.length) {
+    output.textContent = `请选取或填写${missing.map(mode => pointLabels[mode]).join('和')}`;
+    return;
+  }
+  const {a, b} = task;
+  const lines = points.map(mode => `${pointLabels[mode]} · ${task[mode].xyz.map(axis => (axis * 1000).toFixed(1)).join(' / ')} mm`);
+  if (points.length === 2) {
+    if (a.image_frame && b.image_frame && a.image_frame !== b.image_frame) {
+      output.textContent = '请在同一张画面上重新选取 A / B，或手动填写其中一个点';
+      return;
+    }
+    const distance = Math.hypot(...b.xyz.map((value, axis) => value - a.xyz[axis])) * 1000;
+    lines.push(`A 到 B 的直线距离 ${distance.toFixed(1)} mm`);
+  }
+  output.textContent = [label, ...lines].join('\n');
+}
+
+function renderTargetOptions(selector, task, mode) {
+  const targets = task.textResult ? task.textResult.targets : [];
+  const placeholder = new Option(targets.length ? '选择画面编号' : '等待识别结果', '');
+  placeholder.disabled = true;
+  selector.replaceChildren(placeholder, ...targets.map(target => {
+    const point = target.coordinates && target.coordinates[task.textSource];
+    const option = new Option(`#${target.number} ${target.label}${point ? '' : '（所选深度无有效坐标）'}`, target.number);
+    option.disabled = !point;
+    return option;
+  }));
+  selector.disabled = !targets.some(target => target.coordinates && target.coordinates[task.textSource]);
+  selector.value = task[mode] && task[mode].targetNumber ? String(task[mode].targetNumber) : '';
+}
+
+function selectTarget(mode) {
+  const task = tasks[page];
+  const number = Number($('target-' + mode).value);
+  const item = task.textResult.targets.find(target => target.number === number);
+  const source = task.textSource;
+  const point = item && item.coordinates && item.coordinates[source];
+  if (!item || !point) return;
+  task.pickSequence++;
+  task[mode] = {...point, camera: task.camera, targetNumber: number,
+    source, coordinates: item.coordinates};
+  delete task.drafts[mode];
+  renderPoints();
+  overlay();
+  message('');
+}
+
+function updateTextStatus() {
+  const result = tasks[page].textResult;
+  if (!result) {
+    $('text-state').textContent = '';
+  } else if (!result.targets.length) {
+    $('text-state').textContent = '定格画面 · 未检出目标，可调整描述或手动点选。';
+  } else {
+    const available = result.targets.filter(target =>
+      target.coordinates && target.coordinates[tasks[page].textSource]).length;
+    $('text-state').textContent = `定格画面 · 已识别 ${result.targets.length} 个目标，${available} 个有基座坐标。` +
+      (result.position_error ? ` ${result.position_error}` : '');
+  }
+}
+
+async function locateText(event) {
+  event.preventDefault();
+  const task = tasks[page];
+  const button = $('locate-text');
+  const phrase = task.phrase.trim();
+  if (!phrase || button.disabled) return;
+  const version = viewVersion;
+  const sequence = ++task.locateSequence;
+  const source = $('text-source').value;
+  const camera = task.camera;
+  button.disabled = true;
+  $('text-state').textContent = `正在使用${cameraLabels[camera]}定位（${source === 'rs' ? 'RealSense' : 'VGGT'}）…`;
+  try {
+    const result = await request('/api/locate-text', {phrase, source, camera});
+    if (version !== viewVersion || sequence !== task.locateSequence) return;
+    task.pickSequence++;
+    task.frame = result;
+    task.textResult = result;
+    for (const mode of ['a', 'b']) {
+      const point = task[mode];
+      if (point && (point.targetNumber || (point.image_frame && point.image_frame !== result.id))) task[mode] = null;
+    }
+    task.textSource = source;
+    renderPoints();
+    refreshFrame();
+    overlay();
+    updateTextStatus();
+    message('');
+  } catch (error) {
+    if (version === viewVersion && sequence === task.locateSequence) {
+      $('text-state').textContent = error.message;
+    }
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function renderPoints() {
+  const task = tasks[page];
+  for (const mode of ['a', 'b']) {
+    const element = $('point-' + mode);
+    if (!element) continue;
+    const fields = [...element.querySelectorAll('input')];
+    const dual = $('dual-point-' + mode);
+    if (fields.length) {
+      const point = task[mode];
+      const values = task.drafts[mode] || (point && point.xyz ? point.xyz.map(value => (value * 1000).toFixed(1)) : []);
+      fields.forEach((input, index) => {
+        input.value = values[index] === undefined ? '' : values[index];
+      });
+    } else if (!dual) {
+      coordinates(element, task[mode]);
+    }
+    if (fields.length) updatePointSource(mode);
+    if (dual) dualCoordinates(dual, task[mode] ? task[mode].coordinates : null);
+    const selector = $('target-' + mode);
+    if (selector) renderTargetOptions(selector, task, mode);
+  }
+  if ($('detection-coordinates')) dualCoordinates($('detection-coordinates'), task.a ? task.a.coordinates : null);
+  if ($('candidate-list')) {
+    const list = $('candidate-list');
+    list.replaceChildren(new Option('画面手动点选', 'manual'));
+    if (task.detection) list.add(new Option('杯子候选点', 'cup'));
+    if (task.detection && task.a && task.a.source === 'cup-fit') list.value = 'cup';
+  }
+  if ($('live-set-a')) $('live-set-a').disabled = !tasks.live.a || !tasks.live.a.xyz;
+  if ($('live-set-b')) $('live-set-b').disabled = !tasks.live.a || !tasks.live.a.xyz;
+  clearPointPreview();
+}
+
+function refreshFrame() {
+  if (!$('camera-image')) return;
+  const role = currentCamera();
+  const frame = tasks[page].frame || (status.cameras || {})[role] ||
+    (role === 'fixed' ? status.camera : null);
+  if (!frame) {
+    $('camera-empty').hidden = false;
+    $('frame-wrap').hidden = true;
+    displayedFrame = null;
+    return;
+  }
+  if (loadingFrame || (displayedFrame && displayedFrame.id === frame.id)) return;
+  const image = $('camera-image');
+  const version = viewVersion;
+  loadingFrame = frame.id;
+  image.onload = () => {
+    if (version !== viewVersion) return;
+    displayedFrame = frame;
+    loadingFrame = null;
+    $('camera-empty').hidden = true;
+    $('frame-wrap').hidden = false;
+    overlay();
+  };
+  image.onerror = () => {
+    if (version !== viewVersion) return;
+    loadingFrame = null;
+    displayedFrame = null;
+    $('frame-wrap').hidden = true;
+    $('camera-empty').hidden = false;
+  };
+  image.src = frame.jpeg;
+}
+
+function overlay() {
+  const frame = displayedFrame;
+  if (!frame || !$('overlay')) return;
+  const canvas = $('overlay');
+  const task = tasks[page];
+  canvas.width = frame.width;
+  canvas.height = frame.height;
+  const ctx = canvas.getContext('2d');
+  function annotations() {
+    if (task.detection && task.detection.id === frame.id) {
+      ctx.strokeStyle = '#bce4c8';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(...task.detection.box);
+    }
+    const modes = $('task-modes') ? operations[task.operation].points : ['a', 'b'];
+    if (task.textResult && task.textResult.id === frame.id) {
+      ctx.font = 'bold 17px sans-serif';
+      for (const target of task.textResult.targets) {
+        const [x, y, w, h] = target.box;
+        const selected = modes.find(mode => task[mode] && task[mode].targetNumber === target.number);
+        const color = selected === 'b' ? '#ffd18b' : selected === 'a' ? '#91e5bd' : '#d1e1dc';
+        const name = `#${target.number}`;
+        const tagWidth = ctx.measureText(name).width + 12;
+        const labelX = Math.min(x, canvas.width - tagWidth);
+        const labelY = Math.max(0, y - 23);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = selected ? 3 : 1.5;
+        ctx.strokeRect(x, y, w, h);
+        ctx.fillStyle = color;
+        ctx.fillRect(labelX, labelY, tagWidth, 23);
+        ctx.fillStyle = '#19241d';
+        ctx.fillText(name, labelX + 6, labelY + 17);
+      }
+    }
+    for (const mode of modes) {
+      const point = task[mode];
+      const label = mode.toUpperCase();
+      if (!point || point.image_frame !== frame.id) continue;
+      if (point.box) {
+        ctx.strokeStyle = mode === 'a' ? '#91e5bd' : '#ffd18b';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(point.box[0], point.box[1], point.box[2] - point.box[0], point.box[3] - point.box[1]);
+      }
+      if (!point.xyz) continue;
+      ctx.beginPath();
+      ctx.arc(point.u, point.v, 8, 0, 2 * Math.PI);
+      ctx.fillStyle = mode === 'a' ? '#91e5bd' : '#ffd18b';
+      ctx.fill();
+      ctx.strokeStyle = '#19241d';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.font = 'bold 15px sans-serif';
+      ctx.strokeText(label, point.u + 12, point.v - 9);
+      ctx.fillText(label, point.u + 12, point.v - 9);
+    }
+    if (selectionDrag && selectionDrag.frame === frame) {
+      const [x0, y0, x1, y1] = selectionDrag.box;
+      ctx.strokeStyle = '#ffe579';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([6, 4]);
+      ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+      ctx.setLineDash([]);
+    }
+  }
+  if (task.detection && task.detection.id === frame.id) {
+    const mask = new Image();
+    const detection = task.detection;
+    mask.onload = () => {
+      if (displayedFrame !== frame || task.detection !== detection || $('overlay') !== canvas) return;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.save();
+      ctx.globalAlpha = 0.26;
+      ctx.globalCompositeOperation = 'screen';
+      ctx.drawImage(mask, 0, 0);
+      ctx.restore();
+      annotations();
+    };
+    mask.src = 'data:image/png;base64,' + detection.mask;
+  }
+  annotations();
+}
+
+function pickPixel(event, frame = displayedFrame) {
+  const rect = event.currentTarget.getBoundingClientRect();
+  return [Math.floor((event.clientX - rect.left) * frame.width / rect.width),
+          Math.floor((event.clientY - rect.top) * frame.height / rect.height)];
+}
+
+function beginPick(event) {
+  const frame = displayedFrame;
+  if (!frame || loadingFrame || (event.button !== 0 && event.button !== 1)) return;
+  const [u, v] = pickPixel(event, frame);
+  selectionDrag = {pointerId: event.pointerId, start: [u, v], box: [u, v, u, v],
+                   screen: [event.clientX, event.clientY], frame, mode: tasks[page].mode};
+  event.currentTarget.setPointerCapture(event.pointerId);
+  overlay();
+}
+
+function updatePick(event) {
+  if (!selectionDrag || event.pointerId !== selectionDrag.pointerId) return;
+  const [u, v] = pickPixel(event, selectionDrag.frame);
+  selectionDrag.box = [Math.min(selectionDrag.start[0], u), Math.min(selectionDrag.start[1], v),
+                       Math.max(selectionDrag.start[0], u), Math.max(selectionDrag.start[1], v)];
+  overlay();
+}
+
+function finishPick(event) {
+  if (!selectionDrag || event.pointerId !== selectionDrag.pointerId) return;
+  const selection = selectionDrag;
+  const moved = Math.hypot(event.clientX - selection.screen[0], event.clientY - selection.screen[1]);
+  let box = selection.box;
+  if (moved < 5) {
+    const [u, v] = pickPixel(event, selection.frame);
+    box = [Math.max(0, u - 10), Math.max(0, v - 10),
+           Math.min(selection.frame.width - 1, u + 11),
+           Math.min(selection.frame.height - 1, v + 11)];
+  } else {
+    box = [box[0], box[1], Math.max(box[0] + 1, box[2]), Math.max(box[1] + 1, box[3])];
+  }
+  selectionDrag = null;
+  overlay();
+  requestPoint(selection.frame, selection.mode, box);
+}
+
+function cancelPick(event) {
+  if (!selectionDrag || event.pointerId !== selectionDrag.pointerId) return;
+  selectionDrag = null;
+  overlay();
+}
+
+async function requestPoint(frame, mode, box) {
+  const task = tasks[page];
+  const textFrame = task.textResult && task.textResult.id === frame.id;
+  const source = task.textSource || 'rs';
+  const version = viewVersion;
+  const sequence = ++task.pickSequence;
+  try {
+    const point = await request('/api/point', {frame: frame.id, camera: frame.camera || task.camera,
+                                                box, source,
+                                                text_frame: Boolean(textFrame)});
+    if (version !== viewVersion || sequence !== task.pickSequence) return;
+    task[mode] = {...point, camera: frame.camera || task.camera, source};
+    delete task.drafts[mode];
+    task.frame = frame;
+    renderPoints();
+    refreshFrame();
+    overlay();
+    message(point.xyz ? (mode === 'b' ? '放置中心 B 已设置' : '已读取框选中心坐标') :
+      '所选深度源没有足够的有效深度，可切换来源');
+  } catch (error) {
+    if (version === viewVersion && sequence === task.pickSequence) message(error.message, true);
+  }
+}
+
+async function readDetection() {
+  const version = viewVersion;
+  const task = tasks[page];
+  const sequence = ++task.pickSequence;
+  let scanRequestId = null;
+  cupScanPending = true;
+  if ($('cup-scan')) renderCupGrasp();
+  if ($('read-detection')) $('read-detection').disabled = true;
+  try {
+    const requestResult = await request('/api/cup-grasp/scan', {});
+    scanRequestId = requestResult.request_id;
+    let scanResult = null;
+    for (let attempt = 0; attempt < 240; attempt++) {
+      if (version !== viewVersion || sequence !== task.pickSequence) return;
+      scanResult = await request('/api/cup-grasp/scan-status');
+      if (scanResult.request_id === scanRequestId &&
+          ['detected', 'not_found', 'error'].includes(scanResult.state)) break;
+      if (attempt === 0) message('已请求识别杯子，等待下一帧相机图像…');
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    if (!scanResult || scanResult.request_id !== scanRequestId ||
+        !['detected', 'not_found', 'error'].includes(scanResult.state)) {
+      throw new Error('杯子检测等待超时，请检查检测服务和相机');
+    }
+    if (scanResult.state !== 'detected') {
+      throw new Error(scanResult.message || '没有检测到杯子');
+    }
+    message('杯子已检测，正在计算抓取位姿…');
+    let data;
+    for (let attempt = 0; attempt < 40; attempt++) {
+      if (version !== viewVersion || sequence !== task.pickSequence) return;
+      try {
+        data = await request('/api/detection');
+        break;
+      } catch (error) {
+        if (attempt === 39) throw error;
+        await new Promise(resolve => setTimeout(resolve, 250));
+      }
+    }
+    if (version !== viewVersion || sequence !== task.pickSequence) return;
+    task.frame = data;
+    task.detection = data;
+    task.a = {...data.point, source: 'cup-fit', coordinates: {cupFit: true, xyz: data.point.xyz}};
+    if (page === 'cup') populateCupGraspPosition(data.point);
+    renderPoints();
+    refreshFrame();
+    overlay();
+    renderCupGrasp();
+    message('杯子已识别，确认坐标后点击“抓取杯子”继续');
+  } catch (error) {
+    if (version === viewVersion && sequence === task.pickSequence) message(error.message, true);
+  } finally {
+    cupScanPending = false;
+    if ($('read-detection')) $('read-detection').disabled = false;
+    if ($('cup-scan')) renderCupGrasp();
+  }
+}
+
+function mountSnapshotPage(showCloud) {
+  $('inspector').innerHTML = `
+    <h2>${showCloud ? '单视角点云' : '深度快照'}</h2>
+    <div class="button-row" id="snapshot-cameras" role="group" aria-label="采集相机">
+      ${Object.entries(cameraLabels).map(([camera, label]) =>
+        `<button type="button" value="${camera}">${label}</button>`).join('')}
+    </div>
+    <label class="check-field"><input type="checkbox" id="snapshot-diagnostic"> 诊断原始输出（仅供查看）</label>
+    ${showCloud ? '<div class="button-row"><button id="rescan-cloud">重采</button><button id="download-cloud" disabled>导出 PLY</button></div>' : ''}
+    <p class="metadata text-hint" id="snapshot-summary" role="status"></p>
+    ${showCloud ? '<p class="metadata text-hint">PLY 使用相机光学坐标系，单位为米。</p>' + cloudReadout : ''}`;
+  if (showCloud) {
+    mountCloudViewer();
+    $('rescan-cloud').onclick = () => takeSnapshot(cameraByPage.cloud, true);
+    $('download-cloud').onclick = () => downloadCloud(cloud.camera_points, cloud.camera_frame,
+      `vggt_cloud_${cameraByPage.cloud}.ply`);
+  } else {
+    $('stage').innerHTML = '<div class="viewer"><div class="empty">选择相机采集同一帧的彩色与深度</div></div>';
+  }
+  $('snapshot-diagnostic').checked = diagnostic;
+  $('snapshot-diagnostic').onchange = event => {
+    diagnostic = event.target.checked;
+    takeSnapshot(cameraByPage[page], true);
+  };
+  for (const button of $('snapshot-cameras').querySelectorAll('button')) {
+    button.onclick = () => takeSnapshot(button.value, !showCloud);
+  }
+  if (showCloud || depthCaptured) takeSnapshot(cameraByPage[page], false);
+}
+
+async function takeSnapshot(camera, fresh) {
+  const activePage = page;
+  const version = viewVersion;
+  const key = `${camera}:${diagnostic}`;
+  cameraByPage[activePage] = camera;
+  const controls = [...$('snapshot-cameras').querySelectorAll('button'), $('snapshot-diagnostic')];
+  if ($('rescan-cloud')) controls.push($('rescan-cloud'));
+  for (const button of $('snapshot-cameras').querySelectorAll('button')) {
+    button.setAttribute('aria-pressed', String(button.value === camera));
+  }
+  if (activePage === 'cloud') {
+    $('download-cloud').disabled = true;
+    setCloud(null);
+  }
+  controls.forEach(control => { control.disabled = true; });
+  $('snapshot-summary').textContent = `正在采集${cameraLabels[camera]}…`;
+  try {
+    let data = fresh ? null : snapshots.get(key);
+    if (!data) {
+      data = await request(`/api/snapshot?cam=${camera}&diag=${diagnostic ? 1 : 0}`);
+      if (!data.model_error) snapshots.set(key, data);
+    }
+    if (version !== viewVersion) return;
+    if (activePage === 'depth') {
+      depthCaptured = true;
+      renderDepthSnapshot(data);
+    } else if (data.cloud && data.cloud.points.length) {
+      setCloud({...data.cloud, view: camera});
+      $('download-cloud').disabled = false;
+    }
+    const depthStatus = data.model_error || (data.cloud && !data.cloud.points.length && activePage === 'cloud' ?
+      '该深度范围没有点云' : '');
+    $('snapshot-summary').textContent = activePage === 'depth' ? depthSummary(data) :
+      `${cameraLabels[camera]} · ${data.cloud ? data.cloud.frame + ' · ' + data.cloud.points.length + ' 点' : '无点云'} · 有效深度 ${percent(data.valid_ratio)} · 尺度 ${data.scale} · ${data.time}`;
+    if (data.diagnostic) $('snapshot-summary').textContent += ' · 原始深度诊断';
+    message(depthStatus, Boolean(depthStatus));
+  } catch (error) {
+    if (version === viewVersion) {
+      $('snapshot-summary').textContent = '';
+      message(error.message, true);
+    }
+  } finally {
+    controls.forEach(control => { control.disabled = false; });
+  }
+}
+
+function percent(value) {
+  return value == null ? '—' : `${Math.round(value * 100)}%`;
+}
+
+function depthSummary(data) {
+  const mm = value => value == null ? '—' : `${value} mm`;
+  return `延迟 ${data.latency_s}s · 模型中位 ${mm(data.median_mm)} · RealSense 中位 ${mm(data.sensor_median_mm)}
+` +
+    `带内覆盖 ${percent(data.coverage)} · 有效深度 ${percent(data.valid_ratio)} · 模型状态 ${data.model_status || '—'} · 尺度 ${data.scale}`;
+}
+
+function renderDepthSnapshot(data) {
+  const grid = document.createElement('div');
+  grid.className = 'depth-grid';
+  const modelLabel = data.diagnostic ? 'VGGT 原始深度（仅供诊断）' : 'VGGT 估计';
+  for (const [name, key] of [['彩色原图', 'rgb'], [modelLabel, 'model'], ['RealSense 对照', 'measured']]) {
+    const figure = document.createElement('figure');
+    const caption = document.createElement('figcaption');
+    caption.textContent = name;
+    figure.append(caption);
+    if (data[key]) {
+      const image = new Image();
+      image.src = 'data:image/jpeg;base64,' + data[key];
+      image.alt = name;
+      figure.append(image);
+    } else {
+      const empty = document.createElement('p');
+      empty.className = 'metadata empty-depth';
+      empty.textContent = '模型深度不可用';
+      figure.append(empty);
+    }
+    grid.append(figure);
+  }
+  $('stage').replaceChildren(grid);
+}
+
+async function commandHand(command, label, positionMm = null, forceN = null) {
+  const version = viewVersion;
+  if (gripperPending) return;
+  gripperPending = true;
+  renderStatus();
+  try {
+    message(`夹爪正在${label}…`);
+    const result = await request('/api/gripper', {command, position_mm: positionMm, force_n: forceN});
+    lastGripperWidth = result.width_mm;
+    renderStatus();
+    if (version === viewVersion) message(result.stalled ?
+      `夹爪在 ${result.width_mm.toFixed(1)} mm 处受阻` : `夹爪开口 ${result.width_mm.toFixed(1)} mm`);
+  } catch (error) {
+    if (version === viewVersion) message(error.message, true);
+  } finally {
+    gripperPending = false;
+    renderStatus();
+  }
+}
+
+async function previewHover() {
+  const version = viewVersion;
+  const point = tasks.motion.a;
+  const height = hoverHeight;
+  const heightMm = Number(height);
+  const isCurrent = () => version === viewVersion && point === tasks.motion.a && height === hoverHeight;
+  if ($('check-hover').disabled) return;
+  hoverPending = true;
+  updatePointActions();
+  $('hover-status').textContent = '正在规划…';
+  try {
+    const result = await request('/api/hover', {...point, height_mm: heightMm});
+    if (isCurrent()) {
+      $('hover-status').textContent = `选中点上方 ${heightMm} mm · ${result.points} 个轨迹点 · ${result.seconds.toFixed(1)} s`;
+    }
+  } catch (error) {
+    if (isCurrent()) $('hover-status').textContent = error.message;
+  } finally {
+    hoverPending = false;
+    updatePointActions();
+  }
+}
+
+const cloudReadout = `<div class="side-section"><h2>选中位置</h2>
+  <p class="metadata">左键拖动旋转，右键拖动平移，滚轮缩放，单击读取坐标。</p>
+  <div id="cloud-point" class="metadata">等待点选</div></div>`;
+let projection = [];
+
+function mountCloudViewer() {
+  $('stage').innerHTML = '<div class="viewer"><canvas id="cloud-canvas" aria-label="点云视图"></canvas></div>';
+  bindCloud();
+  setCloud(null);
+}
+
+function setCloud(data) {
+  cloud = data;
+  cloudSelection = null;
+  panX = panY = 0;
+  zoom = 1;
+  if (data) {
+    data.center = [0, 1, 2].map(axis =>
+      data.points.reduce((sum, point) => sum + point[axis], 0) / data.points.length);
+    let radius = 0.01;
+    for (const [x, y, z] of data.points) {
+      radius = Math.max(radius, Math.hypot(x - data.center[0], y - data.center[1], z - data.center[2]));
+    }
+    data.radius = 2 * radius;
+  }
+  coordinates($('cloud-point'), null);
+  drawCloud();
+}
+
+function drawCloud() {
+  const canvas = $('cloud-canvas');
+  if (!canvas) return;
+  const box = canvas.getBoundingClientRect();
+  canvas.width = Math.max(1, Math.round(box.width));
+  canvas.height = Math.max(1, Math.round(box.height));
+  const ctx = canvas.getContext('2d');
+  if (!cloud) {
+    projection = [];
+    ctx.fillStyle = '#c5cdc5';
+    ctx.textAlign = 'center';
+    ctx.font = '15px sans-serif';
+    ctx.fillText('采集后显示点云', canvas.width / 2, canvas.height / 2);
+    return;
+  }
+  const cy = Math.cos(yaw), sy = Math.sin(yaw);
+  const cp = Math.cos(pitch), sp = Math.sin(pitch);
+  const scale = Math.min(canvas.width, canvas.height) * zoom / cloud.radius;
+  const project = ([x, y, z]) => {
+    x -= cloud.center[0]; y -= cloud.center[1]; z -= cloud.center[2];
+    const rx = cy * x - sy * y;
+    const ry = sy * x + cy * y;
+    return {x: canvas.width / 2 + panX + rx * scale,
+            y: canvas.height / 2 + panY - (cp * z - sp * ry) * scale,
+            depth: cp * ry + sp * z};
+  };
+  const line = (start, end, color) => {
+    const a = project(start);
+    const b = project(end);
+    ctx.strokeStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+    ctx.stroke();
+  };
+  projection = cloud.points.map((point, index) => ({...project(point), index})).sort((a, b) => a.depth - b.depth);
+  if (cloud.frame === baseFrame) {
+    for (let i = -10; i <= 10; i++) {
+      line([-2, i * .2, 0], [2, i * .2, 0], '#303b33');
+      line([i * .2, -2, 0], [i * .2, 2, 0], '#303b33');
+    }
+  }
+  for (const p of projection) {
+    ctx.fillStyle = `rgb(${cloud.colors[p.index].join(',')})`;
+    ctx.fillRect(p.x, p.y, 2, 2);
+  }
+  if (cloud.frame === baseFrame) {
+    ctx.font = '12px sans-serif';
+    for (const [axis, color, label] of [[[.4, 0, 0], '#ff6767', 'X'],
+      [[0, .4, 0], '#6be58a', 'Y'], [[0, 0, .4], '#77aaff', 'Z']]) {
+      line([0, 0, 0], axis, color);
+      const end = project(axis);
+      ctx.fillStyle = color;
+      ctx.fillText(label, end.x + 3, end.y);
+    }
+  }
+  for (const [role, transform] of Object.entries(cloud.view_frames || {})) {
+    const origin = transform.slice(0, 3).map(row => row[3] / 1000);
+    const corners = [[-.032,-.024,.1],[.032,-.024,.1],[.032,.024,.1],[-.032,.024,.1]]
+      .map(point => transform.slice(0, 3).map((row, axis) =>
+        origin[axis] + point.reduce((sum, value, i) => sum + row[i] * value, 0)));
+    const color = role === 'fixed' ? '#ff6767' : '#6be58a';
+    corners.forEach((corner, i) => {
+      line(origin, corner, color);
+      line(corner, corners[(i + 1) % corners.length], color);
+    });
+  }
+  if (cloudSelection) {
+    const marker = project(cloudSelection);
+    ctx.fillStyle = '#ffd18b';
+    ctx.beginPath();
+    ctx.arc(marker.x, marker.y, 4, 0, 2 * Math.PI);
+    ctx.fill();
+    ctx.font = '12px sans-serif';
+    ctx.fillText(cloudSelection.map(value => (value * 1000).toFixed(0)).join(', ') + ' mm', marker.x + 8, marker.y - 6);
+  }
+}
+
+function bindCloud() {
+  const canvas = $('cloud-canvas');
+  let drag = null;
+  canvas.addEventListener('contextmenu', event => event.preventDefault());
+  canvas.addEventListener('pointerdown', event => {
+    if (event.button !== 0 && event.button !== 2) return;
+    drag = {x: event.clientX, y: event.clientY, dx: event.clientX, dy: event.clientY, button: event.button};
+    canvas.setPointerCapture(event.pointerId);
+  });
+  canvas.addEventListener('pointermove', event => {
+    if (!drag) return;
+    const dx = event.clientX - drag.x;
+    const dy = event.clientY - drag.y;
+    if (drag.button === 2) {
+      panX += dx;
+      panY += dy;
+    } else {
+      yaw += dx * 0.009;
+      pitch += dy * 0.009;
+    }
+    drag.x = event.clientX;
+    drag.y = event.clientY;
+    drawCloud();
+  });
+  canvas.addEventListener('pointerup', event => {
+    if (cloud && drag && drag.button === 0 && Math.hypot(event.clientX - drag.dx, event.clientY - drag.dy) <= 5) {
+      selectCloudPoint(event, canvas);
+    }
+    drag = null;
+  });
+  canvas.addEventListener('pointercancel', () => { drag = null; });
+  canvas.addEventListener('wheel', event => {
+    event.preventDefault();
+    zoom = Math.max(0.2, Math.min(8, zoom * Math.exp(-event.deltaY * 0.001)));
+    drawCloud();
+  }, {passive: false});
+}
+
+async function selectCloudPoint(event, canvas) {
+  const rect = canvas.getBoundingClientRect();
+  const x = (event.clientX - rect.left) * canvas.width / rect.width;
+  const y = (event.clientY - rect.top) * canvas.height / rect.height;
+  const scale = Math.min(canvas.width, canvas.height) * zoom / cloud.radius;
+  let point;
+  for (const distance of [.04, .1, .25]) {
+    point = projection.slice().reverse().find(p => Math.hypot(p.x - x, p.y - y) < distance * scale);
+    if (point) break;
+  }
+  if (!point) {
+    coordinates($('cloud-point'), null, '点击未命中点云，请重试');
+    return;
+  }
+  cloudSelection = cloud.points[point.index];
+  coordinates($('cloud-point'), {xyz: cloudSelection, frame: cloud.frame});
+  drawCloud();
+  const version = viewVersion;
+  try {
+    await request('/api/cloudclick', {xyz: cloudSelection, frame: cloud.frame, view: cloud.view});
+  } catch (error) {
+    if (version === viewVersion) message(error.message, true);
+  }
+}
+
+function mountMultiPage() {
+  mountCloudViewerPanel();
+  mountCloudViewer();
+  $('multi-run').onsubmit = takeMulti;
+  $('multi-download').onclick = () => downloadCloud(multi.world_points, 'vggt_world', 'vggt_mv_world.ply');
+  if (multi) {
+    renderMulti(multi);
+  } else {
+    const version = viewVersion;
+    request('/api/mv/last').then(data => {
+      if (version === viewVersion && !$('capture-multi').disabled && !multi && data.result) renderMulti(data.result);
+    }).catch(error => { if (version === viewVersion) message(error.message, true); });
+  }
+}
+
+function mountCloudViewerPanel() {
+  $('inspector').innerHTML = `<h2>多视角重建</h2>
+    <form id="multi-run">
+      <div class="button-row">
+        ${Object.entries(cameraLabels).map(([camera, label]) => `<label class="check-field">
+          <input type="checkbox" name="camera" value="${camera}" ${multiOptions.cams.includes(camera) ? 'checked' : ''}> ${label}
+        </label>`).join('')}
+      </div>
+      <div class="coordinate-fields">
+        <label class="field">采样步长<input id="multi-stride" type="number" required min="1" step="1" value="${multiOptions.stride}"></label>
+        <label class="field">最小深度（m）<input id="multi-min" type="number" required min="0" step="any" value="${multiOptions.z_min_m}"></label>
+        <label class="field">最大深度（m）<input id="multi-max" type="number" required min="0" step="any" value="${multiOptions.z_max_m}"></label>
+      </div>
+      <div class="button-row text-hint"><button class="primary" id="capture-multi">采集</button>
+        <button type="button" id="multi-download" disabled>导出 PLY</button></div>
+    </form>
+    <p class="metadata text-hint" id="multi-summary" role="status"></p>
+    <p class="metadata text-hint">相机视锥：固定为红色，腕部为绿色。PLY 使用 VGGT 世界坐标（米）。</p>
+    ${cloudReadout}`;
+}
+
+function renderMulti(data) {
+  multi = data;
+  setCloud({...data, view: 'multi'});
+  $('multi-download').disabled = false;
+  const anchor = data.anchor.view == null ? '无 RealSense 锚定' :
+    `锚定 ${cameraLabels[data.cams[data.anchor.view]]}（k=${data.anchor.k}）`;
+  const consistency = data.consistency_mm == null || Object.keys(data.view_frames).length < 2 ?
+    '' : ` · 一致性偏差 ${data.consistency_mm} mm`;
+  const missing = data.cams.filter(camera => !data.view_frames[camera]).map(camera => cameraLabels[camera]);
+  $('multi-summary').textContent = `${data.cams.map(cam => cameraLabels[cam]).join(' + ')} · ${data.points.length} 点
+` +
+    `${data.frame} · ${anchor}${consistency}` + (missing.length ? `\n基座变换不可用：${missing.join('、')}` : '');
+}
+
+async function takeMulti(event) {
+  event.preventDefault();
+  const version = viewVersion;
+  const options = {cams: [...$('multi-run').querySelectorAll('[name=camera]:checked')].map(input => input.value),
+    stride: $('multi-stride').valueAsNumber, z_min_m: $('multi-min').valueAsNumber, z_max_m: $('multi-max').valueAsNumber};
+  if (!options.cams.length) return message('请至少选择一个相机', true);
+  if (options.z_min_m >= options.z_max_m) return message('最小深度应小于最大深度', true);
+  Object.assign(multiOptions, options);
+  const button = $('capture-multi');
+  button.disabled = true;
+  message('正在采集并运行 VGGT 多视角重建…');
+  try {
+    const result = await request('/api/mv/capture', options);
+    if (version !== viewVersion) return;
+    renderMulti(result);
+    message('');
+  } catch (error) {
+    if (version === viewVersion) message(error.message, true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function downloadCloud(points, frame, filename) {
+  const header = ['ply', 'format ascii 1.0', `comment ${frame} coordinates in meters`,
+    `element vertex ${points.length}`, 'property float x', 'property float y',
+    'property float z', 'property uchar red', 'property uchar green', 'property uchar blue',
+    'end_header'].join('\n');
+  const data = points.map((point, index) =>
+    [...point.map(axis => axis.toFixed(4)), ...cloud.colors[index]].join(' '));
+  const url = URL.createObjectURL(new Blob([header, '\n', data.join('\n'), '\n']));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function poll() {
+  try {
+    status = await request('/api/status');
+  } catch {
+    status = {};
+  } finally {
+    renderStatus();
+    refreshFrame();
+    setTimeout(poll, 550);
+  }
+}
+
+for (const [id, [, , label]] of Object.entries(pages)) {
+  const link = document.createElement('a');
+  link.href = '#' + id;
+  link.textContent = label;
+  $('navigation').append(link);
+}
+window.addEventListener('hashchange', mount);
+window.addEventListener('resize', drawCloud);
+$('clear-event-log').onclick = () => $('event-log').replaceChildren();
+$('global-estop').onclick = emergencyStopAll;
+$('global-estop-reset').onclick = resetEmergencyStop;
+mount();
+poll();
+refreshEventLog();
+eventLogTimer = setInterval(refreshEventLog, 750);

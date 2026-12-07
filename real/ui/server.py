@@ -1,0 +1,1965 @@
+#!/usr/bin/env python3
+"""Local web console for the running franka3 ROS graph."""
+
+import argparse
+import base64
+import json
+import os
+import secrets
+import signal
+import socket
+import subprocess
+import threading
+import time
+import webbrowser
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+import cv2
+import message_filters
+import numpy as np
+import rclpy
+import yaml
+import zmq
+from action_msgs.msg import GoalStatus
+from control_msgs.action import FollowJointTrajectory, GripperCommand
+from cv_bridge import CvBridge, CvBridgeError
+from geometry_msgs.msg import PoseStamped
+from moveit_msgs.msg import (
+    BoundingVolume,
+    Constraints,
+    OrientationConstraint,
+    PositionConstraint,
+    RobotState,
+)
+from moveit_msgs.srv import GetMotionPlan
+from rclpy.action import ActionClient
+from rclpy.duration import Duration
+from rclpy.executors import ExternalShutdownException
+from rclpy.node import Node
+from rclpy.parameter import Parameter
+from rclpy.qos import qos_profile_sensor_data
+from rclpy.time import Time
+from rcl_interfaces.msg import Log
+from rcl_interfaces.srv import SetParameters
+from sensor_msgs.msg import CameraInfo, Image, JointState
+from shape_msgs.msg import SolidPrimitive
+from std_msgs.msg import String
+from std_srvs.srv import Trigger
+from tf2_ros import Buffer, TransformException, TransformListener
+
+UI_DIR = Path(__file__).resolve().parent
+PACKAGE_DIR = (UI_DIR.parent if (UI_DIR.parent / 'vision').is_dir()
+               else UI_DIR.parents[1] / 'config' / 'grasp_simulation')
+BASE_FRAME = 'fr3_link0'
+DETECTOR_ADDRESS = 'tcp://127.0.0.1:5560'
+VGGT_ADDRESS = 'tcp://127.0.0.1:5563'
+CAMERA_ROLES = ('fixed', 'wrist')
+ARM_JOINTS = tuple(f'fr3_joint{index}' for index in range(1, 8))
+ROS_WARN, ROS_ERROR = (ord(level) if isinstance(level, bytes) else level
+                       for level in (Log.WARN, Log.ERROR))
+class Unavailable(ValueError):
+    pass
+
+
+def encode_image(image, extension='.jpg'):
+    ok, buffer = cv2.imencode(extension, image)
+    if not ok:
+        raise Unavailable('图像编码失败')
+    return buffer.tobytes()
+
+
+def encoded_image(image):
+    return base64.b64encode(encode_image(image)).decode('ascii')
+
+
+def colorize_depth_mm(depth, low=50, high=2500):
+    mask = np.isfinite(depth) & (depth > low) & (depth < high)
+    valid = depth[mask]
+    pixels = np.zeros(depth.shape, np.uint8)
+    if valid.size > 100:
+        near, far = np.percentile(valid, [5, 95])
+        pixels[mask] = np.uint8(np.clip((valid - near) / (far - near + 1e-6), 0, 1) * 255)
+    return encoded_image(cv2.applyColorMap(pixels, cv2.COLORMAP_TURBO))
+
+
+def vggt_image(bgr):
+    ok, jpeg = cv2.imencode('.jpg', bgr, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    if not ok:
+        raise Unavailable('VGGT 输入图像编码失败')
+    return base64.b64encode(jpeg.tobytes()).decode('ascii')
+
+
+def sensor_depth_z16(frame):
+    meters = frame['depth']
+    valid = np.where(np.isfinite(meters) & (meters > 0), meters, 0)
+    return np.clip(np.rint(valid * 10000), 0, 65535).astype(np.uint16)
+
+
+def region_point(frame, box, depth_mm, transform, source):
+    x0, y0, x1, y1 = box
+    region = depth_mm[y0:y1, x0:x1]
+    valid = region[np.isfinite(region) & (region > 50) & (region < 2000)]
+    if valid.size < 20:
+        return None
+    u, v = (x0 + x1) // 2, (y0 + y1) // 2
+    k = frame['k']
+    if not np.isfinite(k).all() or min(k[0, 0], k[1, 1]) <= 0:
+        raise Unavailable('相机内参不可用')
+    z = float(np.median(valid))
+    camera_mm = [(u - k[0, 2]) / k[0, 0] * z, (v - k[1, 2]) / k[1, 1] * z, z, 1.0]
+    xyz_mm = (transform_in_mm(transform) @ camera_mm)[:3]
+    xyz_mm = np.round(xyz_mm, 1)
+    return {'u': u, 'v': v, 'xyz': (xyz_mm / 1000).tolist(), 'frame': BASE_FRAME,
+            'image_frame': frame['id'], 'box': box, 'depth_source': source}
+
+
+def transform_in_mm(transform):
+    result = transform.copy()
+    result[:3, 3] *= 1000
+    return result
+
+
+def vggt_request(request, reset=False):
+    with zmq.Context.instance().socket(zmq.REQ) as socket:
+        socket.setsockopt(zmq.LINGER, 0)
+        socket.setsockopt(zmq.IMMEDIATE, 1)
+        socket.setsockopt(zmq.RCVTIMEO, 60000)
+        socket.setsockopt(zmq.SNDTIMEO, 1500)
+        socket.connect(VGGT_ADDRESS)
+        try:
+            socket.send_json({'command': 'reset'} if reset else request)
+        except zmq.Again as exc:
+            raise Unavailable('VGGT 服务未连接，请先启动 VGGT') from exc
+        try:
+            if reset:
+                socket.recv_json()
+                socket.send_json(request)
+            return socket.recv_json()
+        except zmq.Again as exc:
+            raise Unavailable('等待 VGGT 服务响应超时') from exc
+
+
+def stamp_key(stamp):
+    return f'{stamp.sec}-{stamp.nanosec}'
+
+
+def rotation_matrix(q):
+    q = np.array(q, dtype=float)
+    q /= np.linalg.norm(q)
+    x, y, z, w = q
+    return np.array([
+        [1 - 2 * (y*y + z*z), 2 * (x*y - z*w), 2 * (x*z + y*w)],
+        [2 * (x*y + z*w), 1 - 2 * (x*x + z*z), 2 * (y*z - x*w)],
+        [2 * (x*z - y*w), 2 * (y*z + x*w), 1 - 2 * (x*x + y*y)],
+    ])
+
+
+class Console(Node):
+    def __init__(self, config):
+        super().__init__('franka_web_console')
+        camera = config['camera']
+        wrist = config.get('wrist_camera')
+        self.gripper_config = config['gripper']
+        self.tcp_config = config['workcell'].get('tcp_and_payload')
+        self.cup_config = config['workcell']['cup_geometry']
+        self.bridge = CvBridge()
+        self.frames = deque(maxlen=75)
+        self.wrist_frames = deque(maxlen=8)
+        self.ee_poses = deque(maxlen=500)
+        self.multi_result = None
+        self.cloud_clicks = []
+        self.wrist_handeye = None
+        calibration = PACKAGE_DIR / 'vision' / 'handeye' / 'hand_eye_wrist.npy'
+        if wrist and calibration.is_file():
+            self.wrist_handeye = np.load(calibration, allow_pickle=False)
+            self.wrist_handeye[:3, 3] /= 1000
+        self.selected_frames = deque(maxlen=6)
+        self.text_frames = deque(maxlen=6)
+        self.lock = threading.Lock()
+        self.gripper_lock = threading.Lock()
+        self.pose = None
+        self.cup = None
+        self.cup_task = None
+        self.cup_run = None
+        self.cup_start_requested = False
+        self.emergency_stop_latched = False
+        self.cup_scan = None
+        self.joints = None
+        self.masks = deque(maxlen=12)
+        self.logs = deque(maxlen=400)
+        self.log_id = 0
+        self.last_status = None
+        self.detector_process = None
+        self.detector_lock = threading.Lock()
+        self.pickplace_lock = threading.Lock()
+        self.pickplace_abort = threading.Event()
+        self.target_motion_abort = threading.Event()
+        self.target_motion_state = {'running': False, 'error': None, 'finished': None}
+        self.target_motion_run = None
+        self.target_motion_previews = {}
+        self.pickplace_state = {'running': False, 'phases': [], 'preview': None}
+        self.pickplace_run = None
+        self.pickplace_previews = {}
+        self.active_arm_goal = None
+        self.buffer = Buffer()
+        self.listener = TransformListener(self.buffer, self)
+        self.camera_syncs = []
+        self.subscribe_camera(camera, self.frames)
+        if wrist:
+            self.subscribe_camera(wrist, self.wrist_frames)
+        self.create_subscription(PoseStamped, '/perception/cup_pose', self.on_cup, 10)
+        self.create_subscription(String, '/perception/cup_detection_status',
+                                 self.on_cup_scan_status, 10)
+        self.create_subscription(String, '/cup_grasp_executor/status', self.on_cup_task, 1)
+        self.cup_start = self.create_client(Trigger, '/cup_grasp_executor/start')
+        self.cup_reset = self.create_client(Trigger, '/cup_grasp_executor/reset')
+        self.cup_emergency_stop = self.create_client(
+            Trigger, '/cup_grasp_executor/emergency_stop')
+        self.emergency_stop_client = self.create_client(Trigger, '/robot/emergency_stop')
+        self.emergency_stop_reset_client = self.create_client(
+            Trigger, '/robot/emergency_stop/reset')
+        self.cup_parameters = self.create_client(
+            SetParameters, '/cup_grasp_executor/set_parameters')
+        self.cup_scan_client = self.create_client(Trigger, '/vision_ros_bridge/detect_cup')
+        self.create_subscription(Image, '/perception/cup_mask', self.on_mask, 5)
+        self.create_subscription(PoseStamped, '/franka_robot_state_broadcaster/current_pose',
+                                 self.on_pose, qos_profile_sensor_data)
+        self.create_subscription(JointState, '/franka/joint_states', self.on_joints,
+                                 qos_profile_sensor_data)
+        self.create_subscription(Log, '/rosout', self.on_ros_log, 100)
+        self.hand = ActionClient(self, GripperCommand, '/robot/gripper_command')
+        self.hand_move = ActionClient(self, GripperCommand, '/robot/gripper_move')
+        self.gripper_stop = self.create_client(Trigger, '/robot/gripper_stop')
+        self.arm = ActionClient(self, FollowJointTrajectory, '/robot/execute_trajectory')
+        self.planner = self.create_client(GetMotionPlan, '/plan_kinematic_path')
+        self.add_log('FR3 工作台服务已启动')
+
+    def add_log(self, message, level='INFO', source='ui'):
+        with self.lock:
+            self.log_id += 1
+            entry = {'id': self.log_id, 'time': time.strftime('%H:%M:%S'),
+                     'level': level, 'source': source, 'message': str(message)}
+            self.logs.append(entry)
+        return entry
+
+    def on_ros_log(self, msg):
+        if msg.level >= ROS_WARN:
+            level = 'ERROR' if msg.level >= ROS_ERROR else 'WARN'
+            self.add_log(msg.msg, level, msg.name or 'ROS')
+
+    def subscribe_camera(self, camera, frames):
+        subscribers = [message_filters.Subscriber(self, kind, camera[key], qos_profile=qos_profile_sensor_data)
+                       for kind, key in ((Image, 'image_topic'), (Image, 'aligned_depth_topic'),
+                                         (CameraInfo, 'camera_info_topic'))]
+        sync = message_filters.TimeSynchronizer(subscribers, 6)
+        sync.registerCallback(self.on_frame, frames)
+        self.camera_syncs.append((subscribers, sync))
+
+    def on_frame(self, color, depth, info, frames):
+        if (color.header.frame_id != depth.header.frame_id or
+                color.header.frame_id != info.header.frame_id or
+                (color.width, color.height) != (depth.width, depth.height) or
+                (color.width, color.height) != (info.width, info.height)):
+            return
+        if depth.encoding not in ('16UC1', '32FC1'):
+            return
+        try:
+            bgr = self.bridge.imgmsg_to_cv2(color, 'bgr8')
+            meters = self.bridge.imgmsg_to_cv2(depth).astype(np.float32)
+            jpeg = encode_image(bgr)
+        except (CvBridgeError, cv2.error, Unavailable) as exc:
+            self.get_logger().warning(f'RGB-D frame rejected: {exc}', throttle_duration_sec=4)
+            return
+        if depth.encoding == '16UC1':
+            meters *= 0.001
+        camera = 'fixed' if frames is self.frames else 'wrist'
+        stamp = stamp_key(color.header.stamp)
+        frame = {
+            'id': stamp if camera == 'fixed' else f'{camera}-{stamp}',
+            'stamp_id': stamp, 'camera': camera, 'stamp': color.header.stamp,
+            'source': color.header.frame_id, 'received': time.monotonic(),
+            'jpeg': jpeg, 'bgr': bgr, 'depth': meters,
+            'k': np.asarray(info.k).reshape(3, 3), 'd': np.asarray(info.d),
+            'model': info.distortion_model,
+        }
+        with self.lock:
+            frames.append(frame)
+
+    def on_pose(self, msg):
+        p = msg.pose.position
+        q = msg.pose.orientation
+        self.pose = (time.monotonic(), [p.x, p.y, p.z], msg.header.frame_id,
+                     [q.x, q.y, q.z, q.w])
+        if msg.header.frame_id.lstrip('/') in ('base', 'base_link', BASE_FRAME):
+            values = [p.x, p.y, p.z, q.x, q.y, q.z, q.w]
+            if np.isfinite(values).all() and np.linalg.norm(values[3:]) > 0:
+                transform = np.eye(4)
+                transform[:3, :3] = rotation_matrix(values[3:])
+                transform[:3, 3] = values[:3]
+                with self.lock:
+                    self.ee_poses.append((Time.from_msg(msg.header.stamp).nanoseconds, transform))
+
+    def on_joints(self, msg):
+        self.joints = (time.monotonic(), dict(zip(msg.name, msg.position)))
+
+    def on_cup(self, msg):
+        self.cup = (time.monotonic(), msg)
+
+    def on_cup_task(self, msg):
+        try:
+            state = json.loads(msg.data)
+        except ValueError:
+            return
+        if not isinstance(state, dict) or 'phase' not in state or 'automatic' not in state:
+            return
+        with self.lock:
+            self.cup_task = (time.monotonic(), state)
+            if state['phase'] != 'WAIT_POSES':
+                self.cup_start_requested = False
+            run = self.cup_run
+            if run and state['phase'] in ('DONE', 'FAILED') and not run.get('logged'):
+                run['logged'] = True
+                initial_pose = run['initial_pose']
+                elapsed = time.monotonic() - run['started']
+            else:
+                run = None
+        if run:
+            try:
+                final_pose, _ = self.current_flange_pose()
+                final_text = ', '.join(f'{value * 1000:.1f}' for value in final_pose)
+            except Unavailable:
+                final_text = '不可用'
+            initial_text = ', '.join(f'{value * 1000:.1f}' for value in initial_pose)
+            succeeded = state['phase'] == 'DONE'
+            outcome = '完成' if succeeded else f"失败：{state.get('reason', '')}"
+            self.add_log(
+                f'抓杯任务{outcome} · 末端初始 XYZ [{initial_text}] mm · '
+                f'末端结束 XYZ [{final_text}] mm · 用时 {elapsed:.1f} s',
+                'INFO' if succeeded else 'ERROR')
+
+    def on_cup_scan_status(self, msg):
+        try:
+            state = json.loads(msg.data)
+        except ValueError:
+            return
+        if not isinstance(state, dict) or 'request_id' not in state or 'state' not in state:
+            return
+        with self.lock:
+            self.cup_scan = (time.monotonic(), state)
+
+    def on_mask(self, msg):
+        with self.lock:
+            self.masks.append(msg)
+
+    def frame(self, frame_id=None, max_age=4, allow_text_frame=False):
+        with self.lock:
+            if frame_id is not None:
+                if allow_text_frame:
+                    snapshot = next((item for item in reversed(self.text_frames)
+                                     if item['id'] == frame_id), None)
+                    if snapshot is not None:
+                        return snapshot
+                selected = next((item for item in self.selected_frames
+                                 if item['id'] == frame_id), None)
+                if selected is not None and time.monotonic() - selected['received'] < 30:
+                    return selected
+                wrist = next((item for item in reversed(self.wrist_frames)
+                              if item['id'] == frame_id), None)
+                if wrist is not None:
+                    return wrist
+            match = next((item for item in reversed(self.frames)
+                          if frame_id is None or item['id'] == frame_id), None)
+        if match is None or time.monotonic() - match['received'] > max_age:
+            raise Unavailable('画面已过期或没有同步的 RGB-D 数据，请刷新画面后重试')
+        return match
+
+    def transform(self, frame):
+        try:
+            transform = self.buffer.lookup_transform(
+                BASE_FRAME, frame['source'], Time.from_msg(frame['stamp']),
+                timeout=Duration(seconds=0.15)).transform
+        except TransformException as exc:
+            raise Unavailable(f'相机到 {BASE_FRAME} 的变换不可用') from exc
+        q, t = transform.rotation, transform.translation
+        return rotation_matrix([q.x, q.y, q.z, q.w]), np.array([t.x, t.y, t.z])
+
+    def camera_frame(self, camera):
+        if camera == 'fixed':
+            return self.frame()
+        if camera != 'wrist':
+            raise ValueError('未知相机')
+        with self.lock:
+            frame = self.wrist_frames[-1] if self.wrist_frames else None
+        if frame is None or time.monotonic() - frame['received'] > 4:
+            raise Unavailable('腕部相机没有同步的 RGB-D 数据，请启动腕部相机')
+        return frame
+
+    def camera_to_base(self, camera, frame):
+        if camera == 'wrist':
+            timestamp = Time.from_msg(frame['stamp']).nanoseconds
+            with self.lock:
+                nearest = min(self.ee_poses, key=lambda item: abs(item[0] - timestamp), default=None)
+            if self.wrist_handeye is None or nearest is None or abs(nearest[0] - timestamp) > 250_000_000:
+                return None
+            return nearest[1] @ self.wrist_handeye
+        try:
+            rotation, translation = self.transform(frame)
+        except Unavailable:
+            return None
+        transform = np.eye(4)
+        transform[:3, :3], transform[:3, 3] = rotation, translation
+        return transform
+
+    @staticmethod
+    def rays(frame, pixels):
+        k = frame['k']
+        if not np.isfinite(k).all() or min(k[0, 0], k[1, 1]) <= 0:
+            raise Unavailable('相机内参不可用')
+        pixels = np.asarray(pixels, dtype=np.float64).reshape(-1, 1, 2)
+        if frame['model'] == 'equidistant':
+            rays = cv2.fisheye.undistortPoints(pixels, k, frame['d'])
+        elif frame['model'] in ('plumb_bob', 'rational_polynomial', ''):
+            rays = cv2.undistortPoints(pixels, k, frame['d'])
+        else:
+            raise Unavailable('当前相机的畸变模型暂不支持')
+        return np.column_stack((rays.reshape(-1, 2), np.ones(len(pixels))))
+
+    def point(self, body):
+        if body.get('source', 'rs') not in ('rs', 'vggt'):
+            raise ValueError('未知定位深度源')
+        frame = self.frame(body['frame'], allow_text_frame=body.get('text_frame') is True)
+        camera = body.get('camera', frame.get('camera', 'fixed'))
+        if camera not in CAMERA_ROLES or camera != frame.get('camera', camera):
+            raise ValueError('定位相机与图像不一致')
+        h, w = frame['depth'].shape
+        box = body.get('box')
+        if box is None:
+            u, v = int(body['u']), int(body['v'])
+            if not 0 <= u < w or not 0 <= v < h:
+                raise ValueError('点位超出画面')
+            box = [max(0, u - 10), max(0, v - 10), min(w - 1, u + 11), min(h - 1, v + 11)]
+        if not isinstance(box, list) or len(box) != 4 or any(type(value) is not int for value in box):
+            raise ValueError('框选坐标无效')
+        x0, y0, x1, y1 = box
+        if not (0 <= x0 < x1 < w and 0 <= y0 < y1 < h):
+            raise ValueError('框选超出画面或面积过小')
+        transform = self.camera_to_base(camera, frame)
+        if transform is None:
+            raise Unavailable(f'{camera} 相机到 {BASE_FRAME} 的变换不可用')
+        model = None
+        error = None
+        try:
+            scales = json.loads((PACKAGE_DIR / 'vision' / 'vggt_scale.json').read_text())
+            depth, status, _ = self.model_depth_mm(frame, float(scales[camera]))
+            if depth is None:
+                error = f'VGGT 深度不可用（{status or "无状态"}）'
+            else:
+                model = region_point(frame, box, depth, transform, 'vggt')
+        except Unavailable as exc:
+            error = str(exc)
+        sensor = region_point(frame, box, sensor_depth_z16(frame).astype(np.float32) * 0.1,
+                              transform, 'rs')
+        distance = round(float(np.linalg.norm(np.subtract(model['xyz'], sensor['xyz']))) * 1000, 1) if model and sensor else None
+        with self.lock:
+            if all(item['id'] != frame['id'] for item in self.selected_frames):
+                self.selected_frames.append(frame)
+        coordinates = {'rs': sensor, 'vggt': model, 'delta_mm': distance, 'model_error': error}
+        primary = model if body.get('source') == 'vggt' else sensor
+        if primary is not None:
+            coordinates_mm = [value * 1000 for value in primary['xyz']]
+            self.add_log(
+                f'{camera} 框选定位 {body.get("source", "rs")} · 基座 XYZ '
+                f'{coordinates_mm[0]:.1f}, {coordinates_mm[1]:.1f}, {coordinates_mm[2]:.1f} mm')
+        return {**(primary or {}), 'coordinates': coordinates, 'camera': camera, 'box': box,
+                'image_frame': frame['id']}
+
+    def locate_text(self, phrase, source='rs', camera='fixed'):
+        if not isinstance(phrase, str) or not 0 < len(phrase.strip()) <= 200:
+            raise ValueError('请输入 1–200 字符的目标描述')
+        if source not in ('rs', 'vggt'):
+            raise ValueError('未知定位深度源')
+        if camera not in CAMERA_ROLES:
+            raise ValueError('未知定位相机')
+        frame = self.camera_frame(camera)
+        self.add_log(f'{camera} 相机开始文本定位：{phrase.strip()}')
+        with zmq.Context.instance().socket(zmq.REQ) as socket:
+            socket.setsockopt(zmq.LINGER, 0)
+            socket.setsockopt(zmq.IMMEDIATE, 1)
+            socket.setsockopt(zmq.SNDTIMEO, 1500)
+            socket.setsockopt(zmq.RCVTIMEO, 18000)
+            socket.connect(DETECTOR_ADDRESS)
+            try:
+                socket.send_json({'command': 'locate_text', 'phrase': phrase.strip(),
+                                  'color': base64.b64encode(frame['jpeg']).decode('ascii')})
+            except zmq.Again as exc:
+                self.add_log('文本定位服务未响应', 'WARN')
+                raise Unavailable('GroundingDINO 服务离线，请启动服务') from exc
+            try:
+                result = socket.recv_json()
+            except zmq.Again as exc:
+                self.add_log('文本定位等待超时', 'ERROR')
+                raise Unavailable('GroundingDINO 响应超时，请稍后重试') from exc
+        if not isinstance(result, dict) or result.get('status') != 'OK':
+            self.get_logger().warning(f'Text localization failed: {result!r}')
+            raise Unavailable('文本定位失败，请确认 GroundingDINO 已用新版感知代码启动')
+
+        width = frame['depth'].shape[1]
+        height = frame['depth'].shape[0]
+        detections = []
+        for item in result['detections']:
+            box = np.asarray(item['box'], dtype=float)
+            if box.shape != (4,) or not np.isfinite(box).all():
+                continue
+            x0, y0, x1, y1 = np.clip(np.rint(box), [0, 0, 0, 0], [width - 1, height - 1] * 2).astype(int).tolist()
+            if x1 <= x0 or y1 <= y0:
+                continue
+            u, v = (x0 + x1) // 2, (y0 + y1) // 2
+            detections.append({'label': item['label'], 'box': [x0, y0, x1 - x0, y1 - y0],
+                               'u': u, 'v': v, 'point': None})
+        detections.sort(key=lambda item: (item['u'], item['v']))
+        position_error = None
+        if detections:
+            try:
+                transform = self.camera_to_base(camera, frame)
+                if transform is None:
+                    raise Unavailable(f'相机到 {BASE_FRAME} 的变换不可用')
+            except Unavailable as exc:
+                position_error = str(exc)
+                transform = None
+            sensor_depth = sensor_depth_z16(frame).astype(np.float32) * 0.1
+            try:
+                model_depth = self.localization_model_depth(frame, camera)
+                model_error = None
+            except Unavailable as exc:
+                model_depth, model_error = None, str(exc)
+            for item in detections:
+                x, y, w, h = item['box']
+                box = [x, y, x + w, y + h]
+                sensor = region_point(frame, box, sensor_depth, transform, 'rs') if transform is not None else None
+                model = region_point(frame, box, model_depth, transform, 'vggt') if model_depth is not None and transform is not None else None
+                delta = (round(float(np.linalg.norm(np.subtract(model['xyz'], sensor['xyz']))) * 1000, 1)
+                         if model and sensor else None)
+                item['coordinates'] = {'rs': sensor, 'vggt': model, 'delta_mm': delta,
+                                       'model_error': model_error}
+                item['point'] = item['coordinates'][source]
+                item['point_source'] = source
+        for number, item in enumerate(detections, 1):
+            item['number'] = number
+        with self.lock:
+            self.text_frames.append(frame)
+        self.add_log(f'{camera} 文本定位完成，检出 {len(detections)} 个目标')
+        return {'id': frame['id'], 'camera': camera, 'width': width, 'height': height,
+                'jpeg': '/frame/' + frame['id'], 'targets': detections,
+                'position_error': position_error}
+
+    @staticmethod
+    def cloud(frame, depth_mm, transform, diagnostic):
+        height, width = depth_mm.shape
+        stride = max(1, int(np.sqrt(height * width / 12000)))
+        v, u = np.mgrid[0:height:stride, 0:width:stride]
+        depth = depth_mm[v, u]
+        upper_mm = 8000 if diagnostic else 2500
+        mask = np.isfinite(depth) & (depth > 50) & (depth < upper_mm)
+        k = frame['k']
+        if not np.isfinite(k).all() or min(k[0, 0], k[1, 1]) <= 0:
+            raise Unavailable('相机内参不可用')
+        z = depth[mask] * 0.001
+        x = (u[mask] - k[0, 2]) / k[0, 0] * z
+        y = (v[mask] - k[1, 2]) / k[1, 1] * z
+        camera_points = np.stack((x, y, z), axis=1).round(4)
+        colors = frame['bgr'][v, u][mask][:, ::-1]
+        if transform is None:
+            display_points, display_frame = camera_points, frame['source']
+        else:
+            # The reference snapshot rounds the mm transform to two decimals before display.
+            rounded = transform_in_mm(transform).round(2)
+            display_points = camera_points @ rounded[:3, :3].T + rounded[:3, 3] / 1000
+            display_frame = BASE_FRAME
+        return {'frame': display_frame, 'camera_frame': frame['source'],
+                'points': display_points.tolist(), 'camera_points': camera_points.tolist(),
+                'colors': colors.tolist()}
+
+    def capture_multi(self, options):
+        selected = options.get('cams')
+        if not isinstance(selected, list) or not selected or any(cam not in CAMERA_ROLES for cam in selected):
+            raise ValueError('至少选择一个相机')
+        cameras = [camera for camera in CAMERA_ROLES if camera in selected]
+        stride = int(options.get('stride', 1))
+        low = float(options.get('z_min_m', 0.1))
+        high = float(options.get('z_max_m', 2.5))
+        if stride < 1 or not (np.isfinite(low) and np.isfinite(high) and 0 <= low < high):
+            raise ValueError('步长或深度范围无效')
+        frames = [self.camera_frame(camera) for camera in cameras]
+        transforms = [self.camera_to_base(camera, frame) for camera, frame in zip(cameras, frames)]
+        views = [{'image_b64': vggt_image(frame['bgr']),
+                  'sensor_depth_b64': base64.b64encode(sensor_depth_z16(frame).tobytes()).decode('ascii'),
+                  'sensor_depth_scale': 0.1} for frame in frames]
+        result = vggt_request({'command': 'perceive_multi', 'views': views, 'stride': stride,
+                               'z_min_m': low, 'z_max_m': high})
+        if result.get('status') != 'OK' or not result.get('points'):
+            raise Unavailable(result.get('error') or '该深度范围内没有重建点，请调整范围')
+        view_frames = {camera: transform_in_mm(transform).round(2).tolist()
+                       for camera, transform in zip(cameras, transforms) if transform is not None}
+        candidates = {i: transform_in_mm(transform @ np.linalg.inv(pose))
+                      for i, (transform, pose) in enumerate(zip(transforms, result['cam_poses']))
+                      if transform is not None}
+        world_points = result['points']
+        anchor = result['anchor']['view']
+        world_to_base = consistency = base_view = None
+        display_points = world_points
+        if candidates:
+            index = anchor if anchor in candidates else next(iter(candidates))
+            chosen = candidates[index]
+            world_to_base = chosen.round(3)
+            base_view = cameras[index]
+            consistency = round(max(float(np.linalg.norm(other[:3, 3] - chosen[:3, 3]))
+                                    for other in candidates.values()), 1)
+            display_points = (np.asarray(world_points) @ world_to_base[:3, :3].T +
+                              world_to_base[:3, 3] / 1000).tolist()
+        response = {'points': display_points, 'world_points': world_points, 'colors': result['colors'],
+                    'frame': BASE_FRAME if candidates else 'vggt_world', 'cams': cameras,
+                    'view_frames': view_frames, 'anchor': result['anchor'], 'base_view': base_view,
+                    'consistency_mm': consistency, 'stride': stride, 'z_min_m': low, 'z_max_m': high}
+        with self.lock:
+            self.multi_result = response
+        return response
+
+    def record_cloud_click(self, body):
+        xyz = body.get('xyz')
+        frame = body.get('frame')
+        view = body.get('view')
+        if (not isinstance(xyz, list) or len(xyz) != 3 or not all(
+                type(value) in (float, int) and np.isfinite(float(value)) for value in xyz)
+                or view not in (*CAMERA_ROLES, 'multi') or not isinstance(frame, str)):
+            raise ValueError('点云坐标无效')
+        with self.lock:
+            self.cloud_clicks.append({'id': len(self.cloud_clicks) + 1, 'time': time.strftime('%H:%M:%S'),
+                                      'xyz_mm': [v * 1000 for v in xyz], 'frame': frame, 'view': view})
+            return {'count': len(self.cloud_clicks)}
+
+    def detection(self):
+        cup = self.cup
+        if not cup or time.monotonic() - cup[0] > 3:
+            raise Unavailable('正在等待现有杯子定位和分割数据')
+        msg = cup[1]
+        frame_id = stamp_key(msg.header.stamp)
+        with self.lock:
+            image = next((mask for mask in reversed(self.masks)
+                          if stamp_key(mask.header.stamp) == frame_id), None)
+        if image is None:
+            raise Unavailable('定位和分割帧尚未对齐，请重试')
+        frame = self.frame(frame_id)
+        if msg.header.frame_id != BASE_FRAME:
+            raise Unavailable('检测坐标系与机械臂基座不一致')
+        mono = self.bridge.imgmsg_to_cv2(image, 'mono8')
+        if mono.shape != frame['depth'].shape:
+            raise Unavailable('掩码和画面尺寸不一致')
+        x, y, w, h = cv2.boundingRect(mono)
+        if not w or not h:
+            raise Unavailable('当前帧没有有效分割区域')
+        p = msg.pose.position
+        r, t = self.transform(frame)
+        camera_point = r.T @ (np.array([p.x, p.y, p.z]) - t)
+        if camera_point[2] <= 0:
+            raise Unavailable('抓取点位于相机视野外')
+        args = (camera_point.reshape(1, 1, 3), np.zeros(3), np.zeros(3),
+                frame['k'], frame['d'])
+        projector = cv2.fisheye.projectPoints if frame['model'] == 'equidistant' else cv2.projectPoints
+        uv, _ = projector(*args)
+        u, v = uv.reshape(2)
+        if not (0 <= u < mono.shape[1] and 0 <= v < mono.shape[0]):
+            raise Unavailable('抓取点投影超出画面')
+        return {'id': frame_id, 'width': mono.shape[1], 'height': mono.shape[0],
+                'box': [x, y, w, h],
+                'mask': base64.b64encode(encode_image(mono, '.png')).decode('ascii'),
+                'jpeg': '/frame/' + frame_id, 'point': {
+                    'u': float(u), 'v': float(v), 'xyz': [p.x, p.y, p.z],
+                    'frame': BASE_FRAME, 'image_frame': frame_id}}
+
+    def status(self):
+        now = time.monotonic()
+        cameras = {}
+        for role in CAMERA_ROLES:
+            try:
+                frame = self.camera_frame(role)
+                if now - frame['received'] > 2:
+                    raise Unavailable('相机帧已过期')
+                cameras[role] = {'id': frame['id'], 'camera': role,
+                                 'width': frame['depth'].shape[1],
+                                 'height': frame['depth'].shape[0],
+                                 'jpeg': '/frame/' + frame['id']}
+            except Unavailable:
+                cameras[role] = None
+        nodes = {name for name, _ in self.get_node_names_and_namespaces()}
+        joint_state = self.joints
+        pose = self.pose
+        cup = self.cup
+        with self.lock:
+            pickplace = json.loads(json.dumps(self.pickplace_state))
+            cup_task = self.cup_task
+            cup_start_requested = self.cup_start_requested
+            cup_scan = self.cup_scan
+        cup_state = cup_task[1] if cup_task and now - cup_task[0] < 2 else None
+        cup_active = cup_start_requested or (
+            (cup_state['phase'] not in ('WAIT_POSES', 'DONE', 'FAILED')) if cup_state
+            else 'cup_grasp_executor' in nodes)
+        state = {'camera': cameras['fixed'], 'cameras': cameras,
+                'detection': bool(cup and now - cup[0] < 3),
+                'arm': bool(joint_state and now - joint_state[0] < 2),
+                'moveit': self.planner.service_is_ready(), 'gripper': self.hand.server_is_ready(),
+                'gripper_move': self.hand_move.server_is_ready(),
+                'task_active': cup_active,
+                'cup_task': cup_state,
+                'cup_reset_ready': self.cup_reset.service_is_ready(),
+                'emergency_stop_latched': self.emergency_stop_latched,
+                'emergency_stop_ready': self.emergency_stop_client.service_is_ready(),
+                'cup_scan': (cup_scan[1] if cup_scan and now - cup_scan[0] < 120 else None),
+                'cup_defaults': {
+                    'height_mm': float(self.cup_config['height_m']) * 1000,
+                    'diameter_mm': float(self.cup_config['diameter_m']) * 1000,
+                    'orientation_xyzw': self.cup_config['grasp_orientation_xyzw'],
+                    'pregrasp_height_mm': float(self.cup_config['pregrasp_height_m']) * 1000,
+                    'lift_height_mm': float(self.cup_config['lift_height_m']) * 1000,
+                    'gripper_width_mm': float(self.cup_config['grasp_width_m']) * 1000,
+                },
+                'pickplace_active': pickplace.get('running', False),
+                'pickplace': pickplace,
+                'target_motion_active': self.target_motion_state.get('running', False),
+                'target_motion': json.loads(json.dumps(self.target_motion_state)),
+                'joints': joint_state[1] if joint_state and now - joint_state[0] < 2 else {},
+                'tcp': {'xyz': pose[1], 'frame': pose[2]} if pose and now - pose[0] < 2 else None}
+        current = {key: bool(state[key]) for key in ('camera', 'detection', 'arm', 'moveit', 'gripper')}
+        if self.tcp_config and pose and now - pose[0] < 2:
+            try:
+                flange_xyz, flange_quaternion = self.current_flange_pose()
+                tcp_translation = np.asarray(self.tcp_config['translation_m'], dtype=float)
+                tcp_orientation = np.asarray(self.tcp_config['quaternion_xyzw'], dtype=float)
+                tcp_xyz = flange_xyz + rotation_matrix(flange_quaternion) @ tcp_translation
+                tcp_quaternion = np.asarray(self.quaternion_product(
+                    flange_quaternion.tolist(), tcp_orientation.tolist()), dtype=float)
+                tcp_quaternion /= np.linalg.norm(tcp_quaternion)
+                state['tcp_target'] = {
+                    'xyz': tcp_xyz.tolist(), 'orientation_xyzw': tcp_quaternion.tolist(),
+                    'frame': BASE_FRAME,
+                }
+            except (Unavailable, ValueError, TypeError):
+                state['tcp_target'] = None
+        else:
+            state['tcp_target'] = None
+        if current != self.last_status:
+            if self.last_status is not None:
+                for name, key in [('固定相机', 'camera'), ('杯子感知', 'detection'),
+                                  ('FR3', 'arm'), ('MoveIt', 'moveit'), ('Robotiq', 'gripper')]:
+                    if current[key] != self.last_status[key]:
+                        self.add_log(f'{name}状态变为{"在线" if current[key] else "离线"}',
+                                     'INFO' if current[key] else 'WARN')
+            self.last_status = current
+        return state
+
+    def request_cup_scan(self):
+        status = self.status()
+        if status['task_active'] or status['pickplace_active']:
+            raise Unavailable('抓取任务进行中，不能重新扫描')
+        if not status['camera']:
+            raise Unavailable('固定相机没有新鲜 RGB-D 画面')
+        if not self.cup_scan_client.service_is_ready():
+            raise Unavailable('杯子检测服务尚未就绪')
+        future = self.cup_scan_client.call_async(Trigger.Request())
+        response = self.wait(future, 4)
+        if not response.success:
+            raise Unavailable(response.message)
+        try:
+            request_id = int(response.message)
+        except ValueError as exc:
+            raise Unavailable('杯子检测服务返回了无效请求编号') from exc
+        self.add_log('收到手动识别杯子请求')
+        return {'request_id': request_id, 'state': 'queued',
+                'message': '已请求下一帧固定相机画面进行杯子检测'}
+
+    def reset_cup_grasp(self):
+        if not self.cup_reset.service_is_ready():
+            raise Unavailable('抓杯复位接口离线')
+        response = self.wait(self.cup_reset.call_async(Trigger.Request()), 4)
+        if not response.success:
+            raise Unavailable(response.message)
+        with self.lock:
+            self.cup_run = None
+            self.cup_start_requested = False
+        self.add_log('抓杯执行器已复位，可以重新识别')
+        return {'message': response.message}
+
+    def start_cup_grasp(self, body):
+        if body.get('target') != 'cup':
+            raise ValueError('抓取目标必须是 cup（杯子）')
+        try:
+            position_values = body.get('position_mm')
+            if position_values is None:
+                current_task = self.status()['cup_task']
+                position_values = [coordinate * 1000
+                                   for coordinate in current_task['point']['xyz']]
+            position_mm = np.asarray(position_values, dtype=float)
+            quaternion = np.asarray(body.get(
+                'orientation_xyzw', self.cup_config['grasp_orientation_xyzw']), dtype=float)
+            pregrasp_mm = float(body.get(
+                'pregrasp_height_mm', self.cup_config['pregrasp_height_m'] * 1000))
+            lift_mm = float(body.get(
+                'lift_height_mm', self.cup_config['lift_height_m'] * 1000))
+            gripper_width_mm = float(body.get(
+                'gripper_width_mm', self.cup_config['grasp_width_m'] * 1000))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError('请提供抓取 XYZ、四元数、预抓取/抬升高度和夹爪开口') from exc
+        if position_mm.shape != (3,) or not np.isfinite(position_mm).all() or np.max(np.abs(position_mm)) > 2000:
+            raise ValueError('抓取位置必须是有效的毫米坐标，且每轴绝对值不超过 2000 mm')
+        if quaternion.shape != (4,) or not np.isfinite(quaternion).all():
+            raise ValueError('抓取方向必须是有限的 XYZW 四元数')
+        quaternion_norm = np.linalg.norm(quaternion)
+        if quaternion_norm < 1e-6:
+            raise ValueError('抓取四元数不能为零')
+        quaternion /= quaternion_norm
+        if not 0 < pregrasp_mm <= 1000 or not 0 < lift_mm <= 1000:
+            raise ValueError('预抓取和抬升高度须在 0–1000 mm 范围内')
+        maximum_width_mm = float(self.gripper_config['maximum_width']) * 1000
+        if not 0 < gripper_width_mm <= maximum_width_mm:
+            raise ValueError(f'夹爪开口须在 0–{maximum_width_mm:.1f} mm 范围内')
+        if not self.pickplace_lock.acquire(blocking=False):
+            raise Unavailable('A→B 抓放正在执行')
+        try:
+            if not self.gripper_lock.acquire(blocking=False):
+                raise Unavailable('夹爪正在处理其他请求')
+            try:
+                status = self.status()
+                if status['task_active']:
+                    raise Unavailable('杯子抓取任务已启动')
+                if status.get('target_motion_active'):
+                    raise Unavailable('指定末端位姿运动占用机械臂')
+                if not status['arm']:
+                    raise Unavailable('等待机械臂关节状态')
+                if not self.cup_start.service_is_ready():
+                    raise Unavailable('抓杯执行器离线')
+                if not self.cup_parameters.service_is_ready():
+                    raise Unavailable('抓杯位姿配置接口离线')
+                cup_task = status['cup_task']
+                if not cup_task or not cup_task['ready']:
+                    raise Unavailable((cup_task and cup_task['reason']) or '抓杯执行器未就绪')
+                parameters = {
+                    'manual_pose_enabled': True,
+                    'manual_grasp_x': float(position_mm[0]) / 1000,
+                    'manual_grasp_y': float(position_mm[1]) / 1000,
+                    'manual_grasp_z': float(position_mm[2]) / 1000,
+                    'manual_grasp_qx': float(quaternion[0]),
+                    'manual_grasp_qy': float(quaternion[1]),
+                    'manual_grasp_qz': float(quaternion[2]),
+                    'manual_grasp_qw': float(quaternion[3]),
+                    'manual_pregrasp_height': pregrasp_mm / 1000,
+                    'manual_lift_height': lift_mm / 1000,
+                    'grasp_width': gripper_width_mm / 1000,
+                    'return_to_start': bool(body.get('return_to_start', False)),
+                }
+                parameter_request = SetParameters.Request()
+                parameter_request.parameters = [
+                    Parameter(name=name, value=value).to_parameter_msg()
+                    for name, value in parameters.items()]
+                parameter_response = self.wait(
+                    self.cup_parameters.call_async(parameter_request), 4)
+                failed = next((result for result in parameter_response.results
+                               if not result.successful), None)
+                if failed:
+                    raise Unavailable(f'抓取位姿配置未被执行器接受：{failed.reason}')
+                initial_pose, _ = self.current_flange_pose()
+                with self.lock:
+                    self.cup_start_requested = True
+                    self.cup_run = {
+                        'started': time.monotonic(),
+                        'initial_pose': initial_pose.copy(),
+                        'logged': False,
+                    }
+                try:
+                    future = self.cup_start.call_async(Trigger.Request())
+                except Exception:
+                    with self.lock:
+                        self.cup_start_requested = False
+                    raise
+                future.add_done_callback(self._cup_start_result)
+                response = self.wait(future, 4)
+                if not response.success:
+                    with self.lock:
+                        self.cup_start_requested = False
+                        self.cup_run = None
+                    raise Unavailable(response.message)
+                initial_text = ', '.join(f'{value * 1000:.1f}' for value in initial_pose)
+                return_text = '，抓取后将携杯返回初始末端位置' if parameters['return_to_start'] else ''
+                self.add_log(f'抓杯任务开始 · 末端初始 XYZ [{initial_text}] mm{return_text}')
+                return {'message': response.message}
+            finally:
+                self.gripper_lock.release()
+        finally:
+            self.pickplace_lock.release()
+
+    def _cup_start_result(self, future):
+        try:
+            response = future.result()
+            if response.success:
+                self.add_log(response.message)
+                return
+        except Exception:
+            pass
+        with self.lock:
+            self.cup_start_requested = False
+
+    def detector_is_up(self, timeout_ms=600):
+        with zmq.Context.instance().socket(zmq.REQ) as socket:
+            socket.setsockopt(zmq.LINGER, 0)
+            socket.setsockopt(zmq.IMMEDIATE, 1)
+            socket.setsockopt(zmq.RCVTIMEO, timeout_ms)
+            socket.setsockopt(zmq.SNDTIMEO, timeout_ms)
+            socket.connect(DETECTOR_ADDRESS)
+            try:
+                socket.send_json({'camera': 'fixed', 'targets': [],
+                                  'intrinsics': [1.0, 1.0, 0.0, 0.0]})
+                socket.recv_json()
+                return True
+            except zmq.Again:
+                return False
+
+    def detector_process_ids(self):
+        script = (PACKAGE_DIR / 'vision' / 'detect_server.py').resolve()
+        process_ids = []
+        for entry in Path('/proc').iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                if entry.stat().st_uid != os.getuid():
+                    continue
+                arguments = (entry / 'cmdline').read_bytes().split(b'\0')
+                paths = [os.fsdecode(argument) for argument in arguments if argument]
+                if any(Path(argument).name == script.name and
+                       os.path.realpath(argument) == str(script) for argument in paths):
+                    process_ids.append(int(entry.name))
+            except (OSError, PermissionError):
+                continue
+        return process_ids
+
+    def detector_service_status(self):
+        process = self.detector_process
+        child_running = process is not None and process.poll() is None
+        if process is not None and not child_running:
+            self.detector_process = None
+        process_ids = self.detector_process_ids()
+        running = self.detector_is_up()
+        managed = child_running or bool(process_ids)
+        return {'running': running, 'managed': managed,
+                'starting': bool(managed and not running),
+                'owner': '工作台' if child_running else ('franka3' if process_ids else None)}
+
+    def detector_service(self, action):
+        if action not in ('start', 'stop'):
+            raise ValueError('服务操作必须是 start 或 stop')
+        with self.detector_lock:
+            status = self.detector_service_status()
+            if action == 'start':
+                if status['running']:
+                    self.add_log('检测服务已在线，未重复启动')
+                    return {**status, 'message': '检测服务已经在线'}
+                if status['managed']:
+                    return {**status, 'message': '检测服务仍在加载，请稍候'}
+                host, port = DETECTOR_ADDRESS.removeprefix('tcp://').rsplit(':', 1)
+                with socket.socket() as probe:
+                    if probe.connect_ex((host, int(port))) == 0:
+                        raise Unavailable('检测服务端口已被占用但没有响应，避免重复启动')
+                vision_dir = PACKAGE_DIR / 'vision'
+                python = os.environ.get(
+                    'FRANKA3_GSAM_PYTHON',
+                    '/home/fudan/Softwares/miniconda3/envs/zyc_gsam2/bin/python')
+                script = vision_dir / 'detect_server.py'
+                if not Path(python).is_file() or not script.is_file():
+                    raise Unavailable('检测服务 Python 环境或脚本路径未配置')
+                environment = os.environ.copy()
+                environment.update({
+                    'PYTHONUNBUFFERED': '1',
+                    'MA_DEPTH_SOURCE': 'realsense',
+                    'DS_ZMQ_ADDR': 'tcp://*:5560',
+                    'VGGT_SERVER': VGGT_ADDRESS,
+                })
+                self.detector_process = subprocess.Popen(
+                    [python, str(script)], cwd=vision_dir, env=environment,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, bufsize=1, start_new_session=True)
+                threading.Thread(target=self._read_detector_log,
+                                 args=(self.detector_process,), daemon=True).start()
+                self.add_log('正在启动 GroundingDINO/SAM2 检测服务')
+                return {'running': False, 'managed': True, 'starting': True,
+                        'message': '服务正在加载模型'}
+            process = self.detector_process
+            if process is not None and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=2)
+                self.detector_process = None
+            else:
+                process_ids = self.detector_process_ids()
+                if not process_ids:
+                    raise Unavailable(
+                        '在线服务不是 franka3 启动的 detect_server.py，工作台不会终止其他进程')
+                for process_id in process_ids:
+                    try:
+                        os.kill(process_id, signal.SIGINT)
+                    except ProcessLookupError:
+                        continue
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and any(
+                        Path(f'/proc/{process_id}').exists() for process_id in process_ids):
+                    time.sleep(0.1)
+                for process_id in process_ids:
+                    if Path(f'/proc/{process_id}').exists():
+                        try:
+                            os.kill(process_id, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+            self.add_log('检测服务已停止', 'WARN')
+            return {'running': False, 'managed': False, 'message': '服务已停止'}
+
+    def _read_detector_log(self, process):
+        if process.stdout is None:
+            return
+        for line in process.stdout:
+            self.add_log(line.rstrip(), 'INFO', 'detect_server')
+
+    @staticmethod
+    def wait(future, timeout):
+        event = threading.Event()
+        future.add_done_callback(lambda _: event.set())
+        if not event.wait(timeout):
+            raise Unavailable('ROS 请求超时，请检查控制节点状态')
+        return future.result()
+
+    def hover(self, selected):
+        height_mm = selected.get('height_mm', 150)
+        if type(height_mm) not in (int, float) or not np.isfinite(float(height_mm)) or height_mm <= 0:
+            raise ValueError('悬停高度必须为正数')
+        if not self.planner.service_is_ready():
+            raise Unavailable('MoveIt 规划服务离线')
+        if not self.status()['arm']:
+            raise Unavailable('缺少新鲜的 FR3 关节状态')
+        if not isinstance(self.tcp_config, dict):
+            raise Unavailable('缺少法兰到 TCP 的标定')
+        if 'image_frame' in selected:
+            self.frame(selected['image_frame'])
+        point = selected
+        xyz = point['xyz']
+        if (point['frame'] != BASE_FRAME or not isinstance(xyz, list) or len(xyz) != 3 or
+                any(type(axis) not in (int, float) or not np.isfinite(float(axis)) for axis in xyz)):
+            raise ValueError('点位需要包含基座系的三个有效坐标')
+        x, y, z, w = np.asarray(self.tcp_config['quaternion_xyzw'], dtype=float)
+        # R_base_flange = R_base_tcp (tool down) * inverse(R_flange_tcp).
+        flange_q = np.array([w, z, -y, x])
+        flange_q /= np.linalg.norm(flange_q)
+        target = np.asarray(xyz, dtype=float) + np.array([0., 0., height_mm / 1000])
+        target -= rotation_matrix(flange_q) @ self.tcp_config['translation_m']
+        if not np.isfinite(target).all():
+            raise ValueError('悬停目标坐标无效')
+        position = PositionConstraint()
+        position.header.frame_id = BASE_FRAME
+        position.link_name = self.tcp_config['flange_frame']
+        position.weight = 1.0
+        region = BoundingVolume()
+        sphere = SolidPrimitive(type=SolidPrimitive.SPHERE, dimensions=[0.012])
+        center = PoseStamped().pose
+        center.position.x, center.position.y, center.position.z = target.tolist()
+        center.orientation.w = 1.0
+        region.primitives = [sphere]
+        region.primitive_poses = [center]
+        position.constraint_region = region
+        orientation = OrientationConstraint()
+        orientation.header.frame_id = BASE_FRAME
+        orientation.link_name = position.link_name
+        (orientation.orientation.x, orientation.orientation.y,
+         orientation.orientation.z, orientation.orientation.w) = flange_q.tolist()
+        orientation.absolute_x_axis_tolerance = 0.12
+        orientation.absolute_y_axis_tolerance = 0.12
+        orientation.absolute_z_axis_tolerance = 0.20
+        orientation.weight = 1.0
+        request = GetMotionPlan.Request()
+        plan = request.motion_plan_request
+        plan.group_name = 'fr3_arm'
+        plan.pipeline_id = 'move_group'
+        plan.planner_id = 'RRTConnectkConfigDefault'
+        plan.allowed_planning_time = 5.0
+        plan.max_velocity_scaling_factor = 0.10
+        plan.max_acceleration_scaling_factor = 0.10
+        plan.start_state.is_diff = True
+        plan.goal_constraints = [Constraints(position_constraints=[position],
+                                             orientation_constraints=[orientation])]
+        response = self.wait(self.planner.call_async(request), 8).motion_plan_response
+        points = response.trajectory.joint_trajectory.points
+        if response.error_code.val != response.error_code.SUCCESS or not points:
+            raise Unavailable(f'MoveIt 没有生成轨迹（{response.error_code.val}）')
+        duration = points[-1].time_from_start
+        self.add_log(f'悬停规划完成，共 {len(points)} 个关节轨迹点')
+        return {'points': len(points), 'seconds': duration.sec + duration.nanosec * 1e-9}
+
+    def preview_target_motion(self, body):
+        try:
+            position = np.asarray(body['position_mm'], dtype=float)
+            quaternion = np.asarray(body['orientation_xyzw'], dtype=float)
+            speed = float(body.get('speed_scale', 0.10))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError('请填写末端 XYZ、XYZW 四元数和速度比例') from exc
+        if position.shape != (3,) or not np.isfinite(position).all() or np.max(np.abs(position)) > 2000:
+            raise ValueError('末端 XYZ 必须是有效毫米坐标，且每轴绝对值不超过 2000 mm')
+        if quaternion.shape != (4,) or not np.isfinite(quaternion).all():
+            raise ValueError('方向必须是有限的 XYZW 四元数')
+        quaternion_norm = np.linalg.norm(quaternion)
+        if quaternion_norm < 1e-6:
+            raise ValueError('末端四元数不能为零')
+        quaternion /= quaternion_norm
+        if not 0.03 <= speed <= 0.25:
+            raise ValueError('速度比例须在 0.03–0.25 之间')
+        status = self.validate_arm_motion_readiness()
+        current_flange, current_orientation = self.current_flange_pose()
+        joints = dict(status['joints'])
+        start_state = RobotState()
+        start_state.is_diff = True
+        start_state.joint_state.name = list(ARM_JOINTS)
+        start_state.joint_state.position = [joints[name] for name in ARM_JOINTS]
+        tcp_quaternion = np.asarray(self.tcp_config['quaternion_xyzw'], dtype=float)
+        tcp_inverse = [-tcp_quaternion[0], -tcp_quaternion[1],
+                       -tcp_quaternion[2], tcp_quaternion[3]]
+        flange_quaternion = np.asarray(self.quaternion_product(
+            quaternion.tolist(), tcp_inverse), dtype=float)
+        norm = np.linalg.norm(flange_quaternion)
+        if not np.isfinite(flange_quaternion).all() or norm < 1e-6:
+            raise Unavailable('法兰到 TCP 的旋转标定无效')
+        flange_quaternion /= norm
+        trajectory, _, duration = self.plan_pickplace_target(
+            position, flange_quaternion, start_state, speed)
+        latest_joints = self.status()['joints']
+        if any(name not in latest_joints or abs(latest_joints[name] - joints[name]) > 0.05
+               for name in ARM_JOINTS):
+            raise Unavailable('规划期间机械臂关节位置发生变化，请停稳后重新规划')
+        token = secrets.token_urlsafe(24)
+        self.target_motion_previews[token] = {
+            'created': time.monotonic(), 'trajectory': trajectory,
+            'joints': joints, 'position_mm': position.tolist(),
+            'orientation_xyzw': quaternion.tolist(), 'speed_scale': speed,
+            'seconds': duration, 'current_flange': current_flange.tolist(),
+            'current_orientation': current_orientation.tolist(),
+        }
+        now = time.monotonic()
+        for old_token, preview in list(self.target_motion_previews.items()):
+            if now - preview['created'] > 180:
+                self.target_motion_previews.pop(old_token, None)
+        self.add_log('指定末端位姿的 MoveIt 规划预览已生成')
+        return {key: value for key, value in self.target_motion_previews[token].items()
+                if key not in ('trajectory', 'joints', 'created', 'current_flange', 'current_orientation')} | {
+                    'token': token, 'points': len(trajectory.points)}
+
+    def execute_target_motion(self, body):
+        if body.get('confirmed') is not True or body.get('go') != 'GO':
+            raise ValueError('需要确认目标位姿并输入 GO')
+        token = body.get('token')
+        preview = self.target_motion_previews.get(token)
+        if preview is None or time.monotonic() - preview['created'] > 180:
+            raise Unavailable('位姿规划预览不存在或已过期，请重新规划')
+        status = self.validate_arm_motion_readiness()
+        initial_pose, _ = self.current_flange_pose()
+        if status.get('target_motion_active'):
+            raise Unavailable('已有末端位姿任务正在执行')
+        if any(abs(status['joints'][name] - preview['joints'][name]) > 0.05
+               for name in ARM_JOINTS):
+            self.target_motion_previews.pop(token, None)
+            raise Unavailable('预览后机械臂关节位置已变化，请重新规划')
+        if not self.pickplace_lock.acquire(blocking=False):
+            raise Unavailable('机械臂正在执行其他任务')
+        self.target_motion_abort.clear()
+        self.target_motion_run = {
+            'started': time.monotonic(), 'initial_pose': initial_pose.copy()}
+        with self.lock:
+            self.target_motion_state = {
+                'running': True, 'error': None, 'finished': None,
+                'target_mm': preview['position_mm'],
+            }
+        self.target_motion_previews.pop(token, None)
+        try:
+            threading.Thread(target=self._run_target_motion,
+                             args=(preview['trajectory'],), daemon=True).start()
+        except Exception:
+            with self.lock:
+                self.target_motion_state['running'] = False
+            self.pickplace_lock.release()
+            raise
+        self.add_log('开始执行已确认的末端位姿轨迹', 'WARN')
+        return {'started': True}
+
+    def _run_target_motion(self, trajectory):
+        error = None
+        try:
+            if not self.target_motion_abort.is_set():
+                goal = FollowJointTrajectory.Goal()
+                goal.trajectory = trajectory
+                handle = self.wait(self.arm.send_goal_async(goal), 5)
+                if not handle.accepted:
+                    raise Unavailable('机械臂控制器拒绝目标位姿轨迹')
+                with self.lock:
+                    self.active_arm_goal = handle
+                if self.target_motion_abort.is_set():
+                    self.wait(handle.cancel_goal_async(), 2)
+                final = trajectory.points[-1].time_from_start
+                timeout = max(10, final.sec + final.nanosec * 1e-9 + 8)
+                try:
+                    result = self.wait(handle.get_result_async(), timeout)
+                finally:
+                    with self.lock:
+                        self.active_arm_goal = None
+                if self.target_motion_abort.is_set():
+                    return
+                if result.status != GoalStatus.STATUS_SUCCEEDED or \
+                        result.result.error_code != FollowJointTrajectory.Result.SUCCESSFUL:
+                    raise Unavailable('机械臂未能到达指定末端位姿')
+        except Exception as exc:
+            error = str(exc)
+        finally:
+            with self.lock:
+                self.target_motion_state.update({
+                    'running': False, 'error': error,
+                    'aborted': self.target_motion_abort.is_set(),
+                    'finished': time.strftime('%H:%M:%S'),
+                })
+            if error:
+                outcome = f'指定末端位姿执行失败：{error}'
+            elif self.target_motion_abort.is_set():
+                outcome = '指定末端位姿运动已中止'
+            else:
+                outcome = '指定末端位姿运动完成'
+            run = self.target_motion_run
+            try:
+                final_pose, _ = self.current_flange_pose()
+                final_text = ', '.join(f'{value * 1000:.1f}' for value in final_pose)
+            except Unavailable:
+                final_text = '不可用'
+            if run:
+                initial_text = ', '.join(
+                    f'{value * 1000:.1f}' for value in run['initial_pose'])
+                elapsed = time.monotonic() - run['started']
+                self.add_log(
+                    f'{outcome} · 末端初始 XYZ [{initial_text}] mm · '
+                    f'末端结束 XYZ [{final_text}] mm · 用时 {elapsed:.1f} s',
+                    'ERROR' if error else 'WARN' if self.target_motion_abort.is_set() else 'INFO')
+            self.pickplace_lock.release()
+
+    @staticmethod
+    def quaternion_product(left, right):
+        ax, ay, az, aw = left
+        bx, by, bz, bw = right
+        return [aw * bx + ax * bw + ay * bz - az * by,
+                aw * by - ax * bz + ay * bw + az * bx,
+                aw * bz + ax * by - ay * bx + az * bw,
+                aw * bw - ax * bx - ay * by - az * bz]
+
+    def current_flange_pose(self):
+        state = self.pose
+        if not state or time.monotonic() - state[0] > 2:
+            raise Unavailable('没有新鲜的 FR3 末端位姿')
+        xyz = np.asarray(state[1], dtype=float)
+        quaternion = np.asarray(state[3], dtype=float)
+        norm = np.linalg.norm(quaternion)
+        if not np.isfinite(xyz).all() or not np.isfinite(quaternion).all() or norm < 1e-6:
+            raise Unavailable('FR3 末端位姿无效')
+        quaternion /= norm
+        frame = state[2].lstrip('/')
+        if frame in ('base', 'base_link'):
+            frame = BASE_FRAME
+        if frame != BASE_FRAME:
+            try:
+                transform = self.buffer.lookup_transform(
+                    BASE_FRAME, frame, Time(), timeout=Duration(seconds=0.2)).transform
+            except TransformException as exc:
+                raise Unavailable(f'无法将末端位姿从 {frame} 转到 {BASE_FRAME}') from exc
+            transform_q = [transform.rotation.x, transform.rotation.y,
+                            transform.rotation.z, transform.rotation.w]
+            xyz = rotation_matrix(transform_q) @ xyz + np.array([
+                transform.translation.x, transform.translation.y,
+                transform.translation.z])
+            quaternion = np.asarray(self.quaternion_product(transform_q, quaternion))
+            quaternion /= np.linalg.norm(quaternion)
+        return xyz, quaternion
+
+    @staticmethod
+    def validate_pickplace_values(body, maximum_force):
+        try:
+            points = {'A': np.asarray(body['a_mm'], dtype=float),
+                      'B': np.asarray(body['b_mm'], dtype=float)}
+            grasp_z = float(body['grasp_z_mm'])
+            lift_z = float(body['lift_z_mm'])
+            place_z = float(body['place_z_mm'])
+            force = float(body['grip_force_n'])
+            speed = float(body.get('speed_scale', 0.1))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError('请填写 A/B 坐标、抓取/抬升/放置高度和夹持力') from exc
+        for label, point in points.items():
+            if point.shape != (3,) or not np.isfinite(point).all():
+                raise ValueError(f'{label} 坐标必须是有限的 X/Y/Z 毫米数')
+            if np.max(np.abs(point)) > 2000:
+                raise ValueError(f'{label} 坐标超出可规划范围')
+        if not np.isfinite([grasp_z, lift_z, place_z, force, speed]).all():
+            raise ValueError('抓放参数必须是有限数值')
+        if max(abs(grasp_z), abs(lift_z), abs(place_z)) > 2000:
+            raise ValueError('抓放 Z 高度超出可规划范围')
+        if not 1 <= force <= maximum_force:
+            raise ValueError(f'夹持力必须在 1–{maximum_force:.1f} N 范围内')
+        if not 0.03 <= speed <= 0.25:
+            raise ValueError('轨迹速度比例必须在 0.03–0.25 之间')
+        if lift_z <= grasp_z or lift_z <= place_z:
+            raise ValueError('转移高度必须高于抓取高度和放置高度')
+        return {'A': points['A'], 'B': points['B'], 'grasp_z': grasp_z,
+                'lift_z': lift_z, 'place_z': place_z, 'force': force,
+                'speed': speed}
+
+    def validate_arm_motion_readiness(self):
+        status = self.status()
+        if status['task_active']:
+            raise Unavailable('杯子抓取流程占用机械臂')
+        if status.get('target_motion_active'):
+            raise Unavailable('指定末端位姿运动占用机械臂')
+        if status.get('pickplace_active'):
+            raise Unavailable('A→B 抓放任务正在执行')
+        if not status['arm']:
+            raise Unavailable('FR3 关节状态离线或已过期')
+        if any(name not in status['joints'] for name in ARM_JOINTS):
+            raise Unavailable('FR3 关节状态不完整')
+        if not status['moveit']:
+            raise Unavailable('MoveIt 规划服务离线')
+        if not self.arm.server_is_ready():
+            raise Unavailable('机械臂轨迹执行接口 /robot/execute_trajectory 离线')
+        return status
+
+    def validate_pickplace_readiness(self):
+        status = self.validate_arm_motion_readiness()
+        if status['pickplace_active']:
+            raise Unavailable('A→B 抓放任务正在执行')
+        if not status['gripper'] or not status['gripper_move']:
+            raise Unavailable('夹爪动作接口离线')
+        return status
+
+    def plan_pickplace_target(self, tcp_xyz_mm, flange_quaternion, start_state, speed):
+        translation = np.asarray(self.tcp_config['translation_m'], dtype=float)
+        flange_xyz = (np.asarray(tcp_xyz_mm, dtype=float) / 1000.0 -
+                      rotation_matrix(flange_quaternion) @ translation)
+        position = PositionConstraint()
+        position.header.frame_id = BASE_FRAME
+        position.link_name = self.tcp_config['flange_frame']
+        position.weight = 1.0
+        volume = BoundingVolume()
+        volume.primitives = [SolidPrimitive(type=SolidPrimitive.SPHERE, dimensions=[0.012])]
+        center = PoseStamped().pose
+        center.position.x, center.position.y, center.position.z = flange_xyz.tolist()
+        (center.orientation.x, center.orientation.y,
+         center.orientation.z, center.orientation.w) = flange_quaternion.tolist()
+        volume.primitive_poses = [center]
+        position.constraint_region = volume
+        orientation = OrientationConstraint()
+        orientation.header.frame_id = BASE_FRAME
+        orientation.link_name = position.link_name
+        (orientation.orientation.x, orientation.orientation.y,
+         orientation.orientation.z, orientation.orientation.w) = flange_quaternion.tolist()
+        orientation.absolute_x_axis_tolerance = 0.12
+        orientation.absolute_y_axis_tolerance = 0.12
+        orientation.absolute_z_axis_tolerance = 0.20
+        orientation.weight = 1.0
+
+        request = GetMotionPlan.Request()
+        plan = request.motion_plan_request
+        plan.group_name = 'fr3_arm'
+        plan.pipeline_id = 'move_group'
+        plan.planner_id = 'RRTConnectkConfigDefault'
+        plan.allowed_planning_time = 4.0
+        plan.num_planning_attempts = 3
+        plan.max_velocity_scaling_factor = speed
+        plan.max_acceleration_scaling_factor = min(speed, 0.2)
+        plan.start_state = start_state
+        plan.goal_constraints = [Constraints(
+            position_constraints=[position], orientation_constraints=[orientation])]
+        result = self.wait(self.planner.call_async(request), 7).motion_plan_response
+        trajectory = result.trajectory.joint_trajectory
+        if result.error_code.val != result.error_code.SUCCESS or not trajectory.points:
+            raise Unavailable(f'MoveIt 未能规划目标 ({result.error_code.val})')
+        final = trajectory.points[-1]
+        next_state = RobotState()
+        next_state.is_diff = True
+        next_state.joint_state.name = list(trajectory.joint_names)
+        next_state.joint_state.position = list(final.positions)
+        duration = final.time_from_start.sec + final.time_from_start.nanosec * 1e-9
+        return trajectory, next_state, duration
+
+    def preview_pickplace(self, body):
+        values = self.validate_pickplace_values(
+            body, float(self.gripper_config['maximum_force']))
+        initial_status = self.validate_pickplace_readiness()
+        initial_joints = dict(initial_status['joints'])
+        current_flange, quaternion = self.current_flange_pose()
+        translation = np.asarray(self.tcp_config['translation_m'], dtype=float)
+        current_tcp = (current_flange + rotation_matrix(quaternion) @ translation) * 1000
+        approach_z = max(float(current_tcp[2]), values['lift_z'])
+        targets = [
+            ('抬升到转移高度', [current_tcp[0], current_tcp[1], approach_z]),
+            ('移动到 A 上方', [values['A'][0], values['A'][1], approach_z]),
+            ('下降到抓取高度', [values['A'][0], values['A'][1], values['grasp_z']]),
+            ('抬升目标', [values['A'][0], values['A'][1], values['lift_z']]),
+            ('移动到 B 上方', [values['B'][0], values['B'][1], values['lift_z']]),
+            ('下降到放置高度', [values['B'][0], values['B'][1], values['place_z']]),
+            ('抬升撤离', [values['B'][0], values['B'][1], values['lift_z']]),
+        ]
+        start_state = RobotState()
+        start_state.is_diff = True
+        start_state.joint_state.name = list(ARM_JOINTS)
+        start_state.joint_state.position = [initial_joints[name] for name in ARM_JOINTS]
+        phases = [{'name': '预张开夹爪', 'kind': 'open', 'target_mm': None}]
+        for name, target in targets:
+            trajectory, start_state, duration = self.plan_pickplace_target(
+                target, quaternion, start_state, values['speed'])
+            phases.append({'name': name, 'kind': 'arm',
+                           'target_mm': [round(float(v), 1) for v in target],
+                           'points': len(trajectory.points), 'seconds': round(duration, 2),
+                           'trajectory': trajectory})
+            if name == '下降到抓取高度':
+                phases.append({'name': '夹紧目标', 'kind': 'grasp', 'target_mm': None})
+            elif name == '下降到放置高度':
+                phases.append({'name': '松开放置', 'kind': 'open', 'target_mm': None})
+        latest_joints = self.status()['joints']
+        if any(name not in latest_joints or
+               abs(latest_joints[name] - initial_joints[name]) > 0.05
+               for name in ARM_JOINTS):
+            raise Unavailable('规划期间机械臂关节位置发生变化，请停稳后重新规划')
+        token = secrets.token_urlsafe(24)
+        self.pickplace_previews[token] = {
+            'created': time.monotonic(), 'values': values,
+            'initial_joints': initial_joints, 'phases': phases,
+        }
+        for old_token, preview in list(self.pickplace_previews.items()):
+            if time.monotonic() - preview['created'] > 180:
+                self.pickplace_previews.pop(old_token, None)
+        public_phases = [{key: value for key, value in phase.items() if key != 'trajectory'}
+                         for phase in phases]
+        self.add_log(f'A→B 轨迹预览生成完成，共 {len(targets)} 段机械臂路径')
+        return {'token': token, 'phases': public_phases,
+                'A_mm': values['A'].tolist(), 'B_mm': values['B'].tolist(),
+                'current_tcp_mm': np.round(current_tcp, 1).tolist(),
+                'approach_z_mm': round(approach_z, 1), 'speed_scale': values['speed']}
+
+    def execute_pickplace(self, body):
+        if body.get('go') != 'GO' or body.get('confirmed') is not True:
+            raise ValueError('需要完成双确认并提交 GO')
+        token = body.get('token')
+        preview = self.pickplace_previews.get(token)
+        if preview is None or time.monotonic() - preview['created'] > 180:
+            raise Unavailable('轨迹预览不存在或已过期，请重新规划')
+        if not self.pickplace_lock.acquire(blocking=False):
+            raise Unavailable('机械臂正在执行其他任务')
+        lock_acquired = True
+        try:
+            status = self.validate_pickplace_readiness()
+            delta = max(abs(status['joints'][name] - preview['initial_joints'][name])
+                        for name in ARM_JOINTS)
+            if delta > 0.05:
+                self.pickplace_previews.pop(token, None)
+                raise Unavailable('预览后机械臂关节位置已变化，请重新生成并核对轨迹')
+            self.pickplace_abort.clear()
+            initial_pose, _ = self.current_flange_pose()
+            self.pickplace_run = {
+                'started': time.monotonic(), 'initial_pose': initial_pose.copy()}
+            with self.lock:
+                self.pickplace_state = {
+                    'running': True,
+                    'phases': [{'name': phase['name'], 'status': '待执行'}
+                               for phase in preview['phases']],
+                    'error': None, 'aborted': False, 'started': time.strftime('%H:%M:%S'),
+                }
+            self.pickplace_previews.pop(token, None)
+            threading.Thread(target=self._run_pickplace, args=(preview,), daemon=True).start()
+            lock_acquired = False
+        except Exception:
+            if self.pickplace_state.get('running'):
+                with self.lock:
+                    self.pickplace_state['running'] = False
+            raise
+        finally:
+            if lock_acquired:
+                self.pickplace_lock.release()
+        self.add_log('A→B 抓放开始执行', 'WARN')
+        return {'started': True, 'phases': len(preview['phases'])}
+
+    def _run_arm_trajectory(self, phase, trajectory):
+        if self.pickplace_abort.is_set():
+            return False
+        goal = FollowJointTrajectory.Goal()
+        goal.trajectory = trajectory
+        handle = self.wait(self.arm.send_goal_async(goal), 5)
+        if not handle.accepted:
+            raise Unavailable(f'机械臂控制器拒绝阶段“{phase}”')
+        with self.lock:
+            self.active_arm_goal = handle
+        if self.pickplace_abort.is_set():
+            self.wait(handle.cancel_goal_async(), 2)
+        final_time = trajectory.points[-1].time_from_start
+        timeout = max(10, final_time.sec + final_time.nanosec * 1e-9 + 8)
+        try:
+            result = self.wait(handle.get_result_async(), timeout)
+        finally:
+            with self.lock:
+                self.active_arm_goal = None
+        if self.pickplace_abort.is_set():
+            return False
+        if result.status != GoalStatus.STATUS_SUCCEEDED or \
+                result.result.error_code != FollowJointTrajectory.Result.SUCCESSFUL:
+            raise Unavailable(f'机械臂阶段“{phase}”执行失败')
+        return True
+
+    def _run_gripper_action(self, command, position, effort):
+        if not self.gripper_lock.acquire(blocking=False):
+            raise Unavailable('夹爪正在处理其他请求')
+        try:
+            goal = GripperCommand.Goal()
+            goal.command.position = float(position)
+            goal.command.max_effort = float(effort)
+            client = self.hand if command == 'grasp' else self.hand_move
+            handle = self.wait(client.send_goal_async(goal), 4)
+            if not handle.accepted:
+                raise Unavailable('夹爪适配器拒绝动作')
+            response = self.wait(handle.get_result_async(), 14)
+            if response.status != GoalStatus.STATUS_SUCCEEDED:
+                raise Unavailable('夹爪动作失败，请检查夹爪状态和日志')
+            return response.result.position * 1000
+        finally:
+            self.gripper_lock.release()
+
+    def _run_pickplace(self, preview):
+        error = None
+        aborted = False
+        try:
+            values = preview['values']
+            maximum_width = float(self.gripper_config['maximum_width'])
+            for index, phase in enumerate(preview['phases']):
+                if self.pickplace_abort.is_set():
+                    aborted = True
+                    break
+                with self.lock:
+                    self.pickplace_state['phases'][index]['status'] = '执行中'
+                if phase['kind'] == 'arm':
+                    complete = self._run_arm_trajectory(phase['name'], phase['trajectory'])
+                    if not complete:
+                        aborted = True
+                        with self.lock:
+                            self.pickplace_state['phases'][index]['status'] = '已中止'
+                        break
+                    with self.lock:
+                        self.pickplace_state['phases'][index]['status'] = '完成'
+                elif phase['kind'] == 'open':
+                    width = self._run_gripper_action('move', maximum_width, 0.0)
+                    with self.lock:
+                        self.pickplace_state['phases'][index]['status'] = f'完成，开口 {width:.1f} mm'
+                else:
+                    width = self._run_gripper_action('grasp', 0.0, values['force'])
+                    with self.lock:
+                        self.pickplace_state['phases'][index]['status'] = f'完成，反馈开口 {width:.1f} mm'
+                self.add_log(f"A→B 阶段完成：{phase['name']}")
+        except Exception as exc:
+            error = str(exc)
+            self.add_log(f'A→B 抓放失败：{error}', 'ERROR')
+        finally:
+            with self.lock:
+                self.pickplace_state['running'] = False
+                self.pickplace_state['aborted'] = aborted or self.pickplace_abort.is_set()
+                self.pickplace_state['error'] = error
+                self.pickplace_state['finished'] = time.strftime('%H:%M:%S')
+                was_aborted = self.pickplace_state['aborted']
+            run = self.pickplace_run
+            try:
+                final_pose, _ = self.current_flange_pose()
+                final_text = ', '.join(f'{value * 1000:.1f}' for value in final_pose)
+            except Unavailable:
+                final_text = '不可用'
+            initial_text = ', '.join(
+                f'{value * 1000:.1f}' for value in run['initial_pose']) if run else '不可用'
+            elapsed = time.monotonic() - run['started'] if run else 0.0
+            outcome = (f'失败：{error}' if error else
+                       '已中止' if was_aborted else '全部阶段完成')
+            self.add_log(
+                f'A→B 抓放{outcome} · 末端初始 XYZ [{initial_text}] mm · '
+                f'末端结束 XYZ [{final_text}] mm · 用时 {elapsed:.1f} s',
+                'ERROR' if error else 'WARN' if was_aborted else 'INFO')
+            self.pickplace_lock.release()
+
+    def emergency_stop_pickplace(self):
+        self.pickplace_abort.set()
+        self.target_motion_abort.set()
+        with self.lock:
+            goal = self.active_arm_goal
+        if goal is not None:
+            goal.cancel_goal_async()
+        stop_ready = self.gripper_stop.service_is_ready()
+        if stop_ready:
+            self.gripper_stop.call_async(Trigger.Request())
+        self.add_log('收到软件急停请求', 'WARN')
+        return {'ok': True, 'arm_cancel_requested': goal is not None,
+                'gripper_stop_requested': stop_ready}
+
+    def emergency_stop_all(self):
+        self.emergency_stop_latched = True
+        self.pickplace_abort.set()
+        self.target_motion_abort.set()
+        with self.lock:
+            goal = self.active_arm_goal
+        if goal is not None:
+            goal.cancel_goal_async()
+        if not self.emergency_stop_client.service_is_ready():
+            self.add_log('全局急停失败：机械臂硬件适配器接口离线', 'ERROR')
+            raise Unavailable('机械臂硬件适配器急停接口离线')
+        response = self.wait(
+            self.emergency_stop_client.call_async(Trigger.Request()), 3)
+        if not response.success:
+            self.add_log(f'全局急停请求失败：{response.message}', 'ERROR')
+            raise Unavailable(response.message)
+        if self.cup_emergency_stop.service_is_ready():
+            cup_response = self.wait(
+                self.cup_emergency_stop.call_async(Trigger.Request()), 2)
+            if not cup_response.success:
+                self.add_log(f'抓杯任务取消未确认：{cup_response.message}', 'ERROR')
+        self.add_log(f'全局急停已触发：{response.message}', 'ERROR')
+        return {'ok': True, 'message': response.message}
+
+    def reset_emergency_stop(self):
+        if not self.emergency_stop_reset_client.service_is_ready():
+            raise Unavailable('机械臂硬件适配器急停复位接口离线')
+        response = self.wait(
+            self.emergency_stop_reset_client.call_async(Trigger.Request()), 3)
+        if not response.success:
+            raise Unavailable(response.message)
+        self.emergency_stop_latched = False
+        self.add_log('软件急停锁定已解除。杯子抓取任务如处于失败状态，需在抓杯页单独复位。',
+                     'WARN')
+        return {'ok': True, 'message': response.message}
+
+    def destroy_node(self):
+        if (self.pickplace_state.get('running') or
+                self.target_motion_state.get('running')):
+            self.emergency_stop_pickplace()
+        process = self.detector_process
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+        return super().destroy_node()
+
+    def gripper(self, command, position_mm=None, force_n=None):
+        if command not in ('open', 'close', 'clamp', 'width'):
+            raise ValueError('未知夹爪操作')
+        if not self.gripper_lock.acquire(blocking=False):
+            raise Unavailable('夹爪正在处理一个请求')
+        started = None
+        initial_text = '不可用'
+        try:
+            status = self.status()
+            if (status['task_active'] or status['pickplace_active'] or
+                    status.get('target_motion_active') or not status['gripper']):
+                raise Unavailable('夹爪服务不可用，或杯子任务节点正在运行')
+            goal = GripperCommand.Goal()
+            if command == 'width':
+                if position_mm is None or not np.isfinite(float(position_mm)):
+                    raise ValueError('请输入有限的目标开口毫米数')
+                position = float(position_mm) / 1000
+                maximum = float(self.gripper_config['maximum_width'])
+                if not 0 <= position <= maximum:
+                    raise ValueError(f'目标开口必须在 0–{maximum * 1000:.1f} mm')
+                if not self.hand_move.server_is_ready():
+                    raise Unavailable('指定开口动作接口 /robot/gripper_move 离线')
+                goal.command.position = position
+                goal.command.max_effort = 0.0
+                client = self.hand_move
+            elif command == 'open':
+                goal.command.position = float(self.gripper_config['maximum_width'])
+                goal.command.max_effort = 0.0
+                client = self.hand_move if self.hand_move.server_is_ready() else self.hand
+            else:
+                effort = (float(force_n) if force_n is not None else
+                          float(self.gripper_config['maximum_force']))
+                if not np.isfinite(effort) or not 1 <= effort <= float(self.gripper_config['maximum_force']):
+                    raise ValueError('夹持力超出 real_robot.yaml 的配置范围')
+                goal.command.position = 0.0
+                goal.command.max_effort = effort
+                client = self.hand
+            try:
+                initial_pose, _ = self.current_flange_pose()
+                initial_text = ', '.join(f'{value * 1000:.1f}' for value in initial_pose)
+            except Unavailable:
+                initial_pose = None
+                initial_text = '不可用'
+            started = time.monotonic()
+            self.add_log(
+                f'夹爪动作 {command} 开始 · 末端初始 XYZ '
+                f'[{initial_text}] mm')
+            handle = self.wait(client.send_goal_async(goal), 4)
+            if not handle.accepted:
+                raise Unavailable('夹爪 adapter 拒绝目标，请检查夹爪是否已启用')
+            response = self.wait(handle.get_result_async(), 14)
+            if response.status != GoalStatus.STATUS_SUCCEEDED:
+                raise Unavailable('夹爪动作未成功，请查看 adapter 日志')
+            result = {'width_mm': response.result.position * 1000,
+                      'stalled': bool(response.result.stalled)}
+            try:
+                final_pose, _ = self.current_flange_pose()
+                final_text = ', '.join(f'{value * 1000:.1f}' for value in final_pose)
+            except Unavailable:
+                final_text = '不可用'
+            self.add_log(
+                f'夹爪动作 {command} 完成，反馈开口 {result["width_mm"]:.1f} mm · '
+                f'末端初始 XYZ [{initial_text}] mm · 末端结束 XYZ [{final_text}] mm · '
+                f'用时 {time.monotonic() - started:.1f} s')
+            return result
+        except Exception as exc:
+            if started is not None:
+                self.add_log(
+                    f'夹爪动作 {command} 失败：{exc} · 末端初始 XYZ '
+                    f'[{initial_text}] mm · 用时 {time.monotonic() - started:.1f} s',
+                    'ERROR')
+            raise
+        finally:
+            self.gripper_lock.release()
+
+    @staticmethod
+    def model_depth_mm(frame, scale, diagnostic=False):
+        k = frame['k']
+        request = {'command': 'perceive', 'pose_unit': 'mm',
+                   'frame_id': 'diag' if diagnostic else 'client', 'views': [{
+                       'image_b64': vggt_image(frame['bgr']),
+                       'intrinsics': [[k[0, 0], 0, k[0, 2]], [0, k[1, 1], k[1, 2]], [0, 0, 1]],
+                       'camera_pose': np.eye(4).tolist()}]}
+        if diagnostic:
+            request['diagnostic'] = True
+        result = vggt_request(request, reset=True)
+        status, ratio = result.get('status'), result.get('valid_ratio')
+        if 'depth_mm' not in result or (not diagnostic and status != 'OK'):
+            return None, status, ratio
+        payload = result['depth_mm']
+        depth = np.frombuffer(base64.b64decode(payload['data_b64']),
+                              dtype=payload['dtype']).reshape(payload['shape']).astype(np.float32)
+        scaled = cv2.resize(depth * scale, frame['bgr'].shape[1::-1], interpolation=cv2.INTER_LINEAR)
+        return scaled, status, ratio
+
+    def snapshot(self, camera, diagnostic=False):
+        if camera not in CAMERA_ROLES:
+            raise ValueError('未知相机')
+        frame = self.camera_frame(camera)
+        transform = self.camera_to_base(camera, frame)
+        measured = sensor_depth_z16(frame).astype(np.float32) * 0.1
+        scales = json.loads((PACKAGE_DIR / 'vision' / 'vggt_scale.json').read_text())
+        scale = float(scales[camera])
+        start = time.monotonic()
+        error = None
+        try:
+            depth, status, ratio = self.model_depth_mm(frame, scale, diagnostic)
+        except Unavailable as exc:
+            depth, status, ratio, error = None, None, None, str(exc)
+        valid_sensor = measured[(measured > 50) & (measured < 2500)]
+        result = {'camera': camera, 'diagnostic': diagnostic, 'rgb': base64.b64encode(frame['jpeg']).decode('ascii'),
+                  'measured': colorize_depth_mm(measured), 'model': None, 'scale': scale,
+                  'sensor_median_mm': round(float(np.median(valid_sensor)), 1) if valid_sensor.size else None,
+                  'median_mm': None, 'coverage': None, 'valid_ratio': ratio, 'model_status': status,
+                  'latency_s': round(time.monotonic() - start, 2), 'time': time.strftime('%H:%M:%S')}
+        if depth is None:
+            result['model_error'] = error or f'VGGT 没有返回可用深度（{status or "无状态"}）'
+            return result
+        upper_mm = 8000 if diagnostic else 2500
+        valid = depth[np.isfinite(depth) & (depth > 50) & (depth < upper_mm)]
+        result.update(model=colorize_depth_mm(depth, 50, upper_mm),
+                      median_mm=round(float(np.median(valid)), 1) if valid.size else None,
+                      coverage=round(valid.size / depth.size, 3))
+        result['cloud'] = self.cloud(frame, depth, transform, diagnostic)
+        return result
+
+    def localization_model_depth(self, frame, camera='fixed'):
+        scales = json.loads((PACKAGE_DIR / 'vision' / 'vggt_scale.json').read_text())
+        depth, status, _ = self.model_depth_mm(frame, float(scales[camera]))
+        if depth is None:
+            raise Unavailable(f'VGGT 没有返回可用深度（{status or "无状态"}）')
+        return depth
+
+
+class Handler(BaseHTTPRequestHandler):
+    assets = {'/': ('index.html', 'text/html; charset=utf-8'),
+              '/style.css': ('style.css', 'text/css'),
+              '/app.js': ('app.js', 'text/javascript')}
+
+    def write(self, status, content, content_type):
+        self.send_response(status)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Content-Length', str(len(content)))
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        self.wfile.write(content)
+
+    def write_json(self, status, content):
+        self.write(status, json.dumps(content, ensure_ascii=False, allow_nan=False).encode(),
+                   'application/json; charset=utf-8')
+
+    def dispatch(self, method):
+        url = urlsplit(self.path)
+        path = url.path
+        node = self.server.node
+        if method == 'GET':
+            if path in self.assets:
+                filename, content_type = self.assets[path]
+                return self.write(200, (UI_DIR / filename).read_bytes(), content_type)
+            if path.startswith('/frame/'):
+                frame = node.frame(path.removeprefix('/frame/'), max_age=12, allow_text_frame=True)
+                return self.write(200, frame['jpeg'], 'image/jpeg')
+            if path == '/api/snapshot':
+                query = parse_qs(url.query)
+                camera = query.get('cam', ['fixed'])[0]
+                diagnostic = query.get('diag', ['0'])[0] == '1'
+                return self.write_json(200, node.snapshot(camera, diagnostic))
+            if path == '/api/mv/last':
+                return self.write_json(200, {'result': node.multi_result})
+            if path == '/api/logs':
+                after = int(parse_qs(url.query).get('after', ['0'])[0])
+                with node.lock:
+                    entries = [entry for entry in node.logs if entry['id'] > after]
+                    last_id = node.log_id
+                return self.write_json(200, {'entries': entries, 'last_id': last_id})
+            if path == '/api/vision/status':
+                return self.write_json(200, node.detector_service_status())
+            if path == '/api/cup-grasp/scan-status':
+                state = node.status()['cup_scan']
+                return self.write_json(200, state or {'state': 'idle'})
+            if path == '/api/pickplace/status':
+                return self.write_json(200, node.pickplace_state)
+            reads = {'/api/status': node.status, '/api/detection': node.detection}
+            if path in reads:
+                return self.write_json(200, reads[path]())
+        if method == 'POST':
+            if self.headers.get('Origin') != f'http://{self.headers.get("Host")}':
+                return self.write_json(403, {'error': '请从本机控制台页面发起操作'})
+            length = int(self.headers.get('Content-Length', '0'))
+            if not 0 < length <= 4096:
+                raise ValueError('请求数据长度无效')
+            body = json.loads(self.rfile.read(length))
+            if not isinstance(body, dict):
+                raise ValueError('请求格式无效')
+            if path == '/api/point':
+                return self.write_json(200, node.point(body))
+            if path == '/api/locate-text':
+                return self.write_json(200, node.locate_text(
+                    body.get('phrase'), body.get('source', 'rs'), body.get('camera', 'fixed')))
+            if path == '/api/hover':
+                return self.write_json(200, node.hover(body))
+            if path == '/api/vision/service':
+                return self.write_json(200, node.detector_service(body.get('action')))
+            if path == '/api/pickplace/preview':
+                return self.write_json(200, node.preview_pickplace(body))
+            if path == '/api/target-motion/preview':
+                return self.write_json(200, node.preview_target_motion(body))
+            if path == '/api/target-motion/execute':
+                return self.write_json(200, node.execute_target_motion(body))
+            if path == '/api/cup-grasp/start':
+                return self.write_json(200, node.start_cup_grasp(body))
+            if path == '/api/cup-grasp/scan':
+                return self.write_json(200, node.request_cup_scan())
+            if path == '/api/cup-grasp/reset':
+                return self.write_json(200, node.reset_cup_grasp())
+            if path == '/api/pickplace/execute':
+                return self.write_json(200, node.execute_pickplace(body))
+            if path == '/api/pickplace/estop':
+                return self.write_json(200, node.emergency_stop_pickplace())
+            if path == '/api/emergency-stop':
+                return self.write_json(200, node.emergency_stop_all())
+            if path == '/api/emergency-stop/reset':
+                return self.write_json(200, node.reset_emergency_stop())
+            if path == '/api/mv/capture':
+                return self.write_json(200, node.capture_multi(body))
+            if path == '/api/cloudclick':
+                return self.write_json(200, node.record_cloud_click(body))
+            if path == '/api/gripper':
+                return self.write_json(200, node.gripper(
+                    body['command'], body.get('position_mm'), body.get('force_n')))
+        return self.write_json(404, {'error': '接口不存在'})
+
+    def handle_request(self, method):
+        try:
+            if self.headers.get('Host') not in self.server.allowed_hosts:
+                return self.write_json(403, {'error': '控制台仅接受本机地址'})
+            self.dispatch(method)
+        except Unavailable as exc:
+            self.server.node.add_log(str(exc), 'WARN')
+            self.write_json(409, {'error': str(exc)})
+        except (ValueError, KeyError, TypeError, OverflowError) as exc:
+            self.server.node.add_log(str(exc), 'WARN')
+            self.write_json(400, {'error': str(exc)})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as exc:
+            self.server.node.get_logger().error(str(exc))
+            self.server.node.add_log(f'HTTP 请求失败：{exc}', 'ERROR')
+            self.write_json(500, {'error': '处理失败，详情见控制台终端'})
+
+    def do_GET(self):
+        self.handle_request('GET')
+
+    def do_POST(self):
+        self.handle_request('POST')
+
+    def log_message(self, *_):
+        pass
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--port', type=int, default=8090)
+    parser.add_argument('--open-browser', choices=('true', 'false'), default='false')
+    parser.add_argument('--profile', type=Path,
+                        default=PACKAGE_DIR / 'config' / 'real_robot.yaml')
+    args = parser.parse_args()
+    config = yaml.safe_load(args.profile.read_text())
+    rclpy.init()
+    node = Console(config)
+
+    def spin():
+        try:
+            rclpy.spin(node)
+        except ExternalShutdownException:
+            pass
+
+    try:
+        with ThreadingHTTPServer(('127.0.0.1', args.port), Handler) as server:
+            server.node = node
+            port = server.server_port
+            server.allowed_hosts = {f'127.0.0.1:{port}', f'localhost:{port}'}
+            spinner = threading.Thread(target=spin, daemon=True)
+            spinner.start()
+            url = f'http://127.0.0.1:{port}'
+            print(f'FR3 UI {url}', flush=True)
+            if args.open_browser == 'true' and (
+                    os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY') or
+                    os.environ.get('BROWSER')):
+                threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                if rclpy.ok():
+                    rclpy.shutdown()
+                spinner.join(timeout=2)
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()
