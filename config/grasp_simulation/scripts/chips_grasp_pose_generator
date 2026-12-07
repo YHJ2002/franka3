@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+
+"""Generate provisional grasp poses for the flexible chips package.
+
+This node deliberately has its own topics and parameters. It is kept separate
+from the cup pose generator until chips perception and its final grasp policy
+are supplied.
+"""
+
+import copy
+import math
+
+import rclpy
+from geometry_msgs.msg import PoseStamped
+from rclpy.node import Node
+
+
+class ChipsGraspPoseGenerator(Node):
+    def __init__(self):
+        super().__init__('chips_grasp_pose_generator')
+        self.declare_parameter('observed_pose_topic', '/perception/chips_observed_pose')
+        self.declare_parameter('chips_pose_topic', '/perception/chips_pose')
+        self.declare_parameter('pregrasp_topic', '/grasp/chips/pregrasp_pose')
+        self.declare_parameter('grasp_topic', '/grasp/chips/grasp_pose')
+        self.declare_parameter('lift_topic', '/grasp/chips/lift_pose')
+        self.declare_parameter('center_z_m', -0.030)
+        self.declare_parameter('thickness_m', 0.025)
+        self.declare_parameter('grasp_width_m', 0.063)
+        self.declare_parameter('pregrasp_distance_m', 0.100)
+        self.declare_parameter('lift_height_m', 0.100)
+        self.declare_parameter('approach_x', 0.0)
+        self.declare_parameter('approach_y', 0.0)
+        self.declare_parameter('approach_z', 1.0)
+        self.declare_parameter('grasp_orientation_x', 1.0)
+        self.declare_parameter('grasp_orientation_y', 0.0)
+        self.declare_parameter('grasp_orientation_z', 0.0)
+        self.declare_parameter('grasp_orientation_w', 0.0)
+
+        self.pregrasp_pub = self.create_publisher(
+            PoseStamped, self.get_parameter('pregrasp_topic').value, 10)
+        self.chips_pose_pub = self.create_publisher(
+            PoseStamped, self.get_parameter('chips_pose_topic').value, 10)
+        self.grasp_pub = self.create_publisher(
+            PoseStamped, self.get_parameter('grasp_topic').value, 10)
+        self.lift_pub = self.create_publisher(
+            PoseStamped, self.get_parameter('lift_topic').value, 10)
+        self.create_subscription(
+            PoseStamped, self.get_parameter('observed_pose_topic').value,
+            self._on_chips_pose, 10)
+
+    def _normalized_vector(self, names, label):
+        vector = [float(self.get_parameter(name).value) for name in names]
+        norm = math.sqrt(sum(value * value for value in vector))
+        if not math.isfinite(norm) or norm < 1e-6:
+            raise ValueError(f'{label} must be a finite nonzero vector')
+        return [value / norm for value in vector]
+
+    def _on_chips_pose(self, chips_pose):
+        if chips_pose.header.frame_id != 'fr3_link0':
+            self.get_logger().warning(
+                f'Ignoring chips pose in unexpected frame {chips_pose.header.frame_id!r}')
+            return
+        try:
+            approach = self._normalized_vector(
+                ('approach_x', 'approach_y', 'approach_z'), 'Approach axis')
+            orientation = self._normalized_vector(
+                ('grasp_orientation_x', 'grasp_orientation_y',
+                 'grasp_orientation_z', 'grasp_orientation_w'),
+                'Grasp orientation')
+            center_z = float(self.get_parameter('center_z_m').value)
+            thickness = float(self.get_parameter('thickness_m').value)
+            grasp_width = float(self.get_parameter('grasp_width_m').value)
+            pregrasp_distance = float(self.get_parameter('pregrasp_distance_m').value)
+            lift_height = float(self.get_parameter('lift_height_m').value)
+            values = [center_z, thickness, grasp_width, pregrasp_distance, lift_height]
+            if not all(math.isfinite(value) and value > 0.0 for value in values[1:]):
+                raise ValueError('chips grasp distances and thickness must be positive')
+            if grasp_width > 0.085:
+                raise ValueError('chips grasp opening exceeds the configured Robotiq width')
+            if not math.isfinite(center_z):
+                raise ValueError('chips center Z must be finite')
+        except (TypeError, ValueError) as exc:
+            self.get_logger().error(f'Invalid chips grasp profile: {exc}')
+            return
+
+        def target(offset):
+            pose = copy.deepcopy(chips_pose)
+            pose.pose.position.z = center_z
+            pose.pose.position.x += approach[0] * offset
+            pose.pose.position.y += approach[1] * offset
+            pose.pose.position.z += approach[2] * offset
+            (pose.pose.orientation.x, pose.pose.orientation.y,
+             pose.pose.orientation.z, pose.pose.orientation.w) = orientation
+            return pose
+
+        pregrasp = target(thickness * 0.5 + pregrasp_distance)
+        grasp = target(0.0)
+        lift = target(lift_height)
+        self.chips_pose_pub.publish(grasp)
+        self.pregrasp_pub.publish(pregrasp)
+        self.grasp_pub.publish(grasp)
+        self.lift_pub.publish(lift)
+
+
+def main():
+    rclpy.init()
+    node = ChipsGraspPoseGenerator()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

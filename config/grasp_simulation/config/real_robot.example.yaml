@@ -54,7 +54,7 @@ workcell:
   cup_geometry:
     height_m: 0.09470
     diameter_m: 0.07650
-    grasp_width_m: 0.073
+    grasp_width_m: 0.067
     grasp_orientation_xyzw: [1.0, 0.0, 0.0, 0.0]
     pregrasp_height_m: 0.100
     lift_height_m: 0.100

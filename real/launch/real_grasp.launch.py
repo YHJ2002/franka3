@@ -79,6 +79,8 @@ def generate_launch_description():
             'use_sim_time': 'false',
             'auto_start': 'false',
             'joint_state_topic': '/franka/joint_states',
+            'pose_timeout_seconds': '300.0',
+            'grasp_planner': 'grasps_rrtstar',
             'end_effector_link': moveit.get('end_effector_link', 'fr3_link8'),
             'attachment_link': moveit.get('attachment_link', 'fr3_link8'),
             'touch_links': moveit.get('touch_links', 'fr3_link8'),

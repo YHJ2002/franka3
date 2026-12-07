@@ -39,6 +39,7 @@ endforeach()
 install(TARGETS cup_pose_estimator sim_cup_pose_estimator DESTINATION lib/${PROJECT_NAME})
 install(PROGRAMS
   scripts/cup_grasp_executor
+  scripts/chips_grasp_pose_generator
   ../../real/scripts/grasp_pose_generator
   ../../sim/scripts/sim_grasp_pose_generator
   ../../real/scripts/real_hardware_adapter

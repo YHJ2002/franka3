@@ -1,0 +1,18 @@
+# Provisional potato-chip package grasp profile.
+# Coordinates are expressed in fr3_link0 and lengths are metres.
+target: chips
+object:
+  length_m: 0.120
+  width_m: 0.080
+  thickness_m: 0.025
+  mass_kg: 0.015
+  type: flexible_fragile
+  collision_model: box
+  center_z_m: -0.030
+
+grasp:
+  opening_m: 0.063
+  orientation_xyzw: [1.0, 0.0, 0.0, 0.0]
+  approach_axis: [0.0, 0.0, 1.0]
+  pregrasp_distance_m: 0.100
+  lift_height_m: 0.100

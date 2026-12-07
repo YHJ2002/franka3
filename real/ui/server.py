@@ -166,6 +166,8 @@ class Console(Node):
         self.gripper_config = config['gripper']
         self.tcp_config = config['workcell'].get('tcp_and_payload')
         self.cup_config = config['workcell']['cup_geometry']
+        chips_profile_path = PACKAGE_DIR / 'config' / 'chips_grasp.yaml'
+        self.chips_config = yaml.safe_load(chips_profile_path.read_text(encoding='utf-8'))
         self.bridge = CvBridge()
         self.frames = deque(maxlen=75)
         self.wrist_frames = deque(maxlen=8)
@@ -183,13 +185,19 @@ class Console(Node):
         self.gripper_lock = threading.Lock()
         self.pose = None
         self.cup = None
+        self.chips = None
         self.cup_task = None
+        self.chips_task = None
         self.cup_run = None
+        self.chips_run = None
         self.cup_start_requested = False
+        self.chips_start_requested = False
         self.emergency_stop_latched = False
         self.cup_scan = None
+        self.chips_scan = None
         self.joints = None
         self.masks = deque(maxlen=12)
+        self.chips_masks = deque(maxlen=12)
         self.logs = deque(maxlen=400)
         self.log_id = 0
         self.last_status = None
@@ -212,20 +220,32 @@ class Console(Node):
         if wrist:
             self.subscribe_camera(wrist, self.wrist_frames)
         self.create_subscription(PoseStamped, '/perception/cup_pose', self.on_cup, 10)
+        self.create_subscription(PoseStamped, '/perception/chips_pose', self.on_chips, 10)
         self.create_subscription(String, '/perception/cup_detection_status',
                                  self.on_cup_scan_status, 10)
+        self.create_subscription(String, '/perception/chips_detection_status',
+                                 self.on_chips_scan_status, 10)
         self.create_subscription(String, '/cup_grasp_executor/status', self.on_cup_task, 1)
+        self.create_subscription(String, '/chips_grasp_executor/status', self.on_chips_task, 1)
         self.cup_start = self.create_client(Trigger, '/cup_grasp_executor/start')
         self.cup_reset = self.create_client(Trigger, '/cup_grasp_executor/reset')
+        self.chips_start = self.create_client(Trigger, '/chips_grasp_executor/start')
+        self.chips_reset = self.create_client(Trigger, '/chips_grasp_executor/reset')
         self.cup_emergency_stop = self.create_client(
             Trigger, '/cup_grasp_executor/emergency_stop')
+        self.chips_emergency_stop = self.create_client(
+            Trigger, '/chips_grasp_executor/emergency_stop')
         self.emergency_stop_client = self.create_client(Trigger, '/robot/emergency_stop')
         self.emergency_stop_reset_client = self.create_client(
             Trigger, '/robot/emergency_stop/reset')
         self.cup_parameters = self.create_client(
             SetParameters, '/cup_grasp_executor/set_parameters')
+        self.chips_parameters = self.create_client(
+            SetParameters, '/chips_grasp_executor/set_parameters')
         self.cup_scan_client = self.create_client(Trigger, '/vision_ros_bridge/detect_cup')
+        self.chips_scan_client = self.create_client(Trigger, '/vision_ros_bridge/detect_chips')
         self.create_subscription(Image, '/perception/cup_mask', self.on_mask, 5)
+        self.create_subscription(Image, '/perception/chips_mask', self.on_chips_mask, 5)
         self.create_subscription(PoseStamped, '/franka_robot_state_broadcaster/current_pose',
                                  self.on_pose, qos_profile_sensor_data)
         self.create_subscription(JointState, '/franka/joint_states', self.on_joints,
@@ -311,7 +331,10 @@ class Console(Node):
     def on_cup(self, msg):
         self.cup = (time.monotonic(), msg)
 
-    def on_cup_task(self, msg):
+    def on_chips(self, msg):
+        self.chips = (time.monotonic(), msg)
+
+    def _on_object_task(self, msg, target):
         try:
             state = json.loads(msg.data)
         except ValueError:
@@ -319,10 +342,10 @@ class Console(Node):
         if not isinstance(state, dict) or 'phase' not in state or 'automatic' not in state:
             return
         with self.lock:
-            self.cup_task = (time.monotonic(), state)
+            setattr(self, f'{target}_task', (time.monotonic(), state))
             if state['phase'] != 'WAIT_POSES':
-                self.cup_start_requested = False
-            run = self.cup_run
+                setattr(self, f'{target}_start_requested', False)
+            run = getattr(self, f'{target}_run')
             if run and state['phase'] in ('DONE', 'FAILED') and not run.get('logged'):
                 run['logged'] = True
                 initial_pose = run['initial_pose']
@@ -338,10 +361,17 @@ class Console(Node):
             initial_text = ', '.join(f'{value * 1000:.1f}' for value in initial_pose)
             succeeded = state['phase'] == 'DONE'
             outcome = '完成' if succeeded else f"失败：{state.get('reason', '')}"
+            label = '抓杯' if target == 'cup' else '抓薯片'
             self.add_log(
-                f'抓杯任务{outcome} · 末端初始 XYZ [{initial_text}] mm · '
+                f'{label}任务{outcome} · 末端初始 XYZ [{initial_text}] mm · '
                 f'末端结束 XYZ [{final_text}] mm · 用时 {elapsed:.1f} s',
                 'INFO' if succeeded else 'ERROR')
+
+    def on_cup_task(self, msg):
+        self._on_object_task(msg, 'cup')
+
+    def on_chips_task(self, msg):
+        self._on_object_task(msg, 'chips')
 
     def on_cup_scan_status(self, msg):
         try:
@@ -353,9 +383,23 @@ class Console(Node):
         with self.lock:
             self.cup_scan = (time.monotonic(), state)
 
+    def on_chips_scan_status(self, msg):
+        try:
+            state = json.loads(msg.data)
+        except ValueError:
+            return
+        if not isinstance(state, dict) or 'request_id' not in state or 'state' not in state:
+            return
+        with self.lock:
+            self.chips_scan = (time.monotonic(), state)
+
     def on_mask(self, msg):
         with self.lock:
             self.masks.append(msg)
+
+    def on_chips_mask(self, msg):
+        with self.lock:
+            self.chips_masks.append(msg)
 
     def frame(self, frame_id=None, max_age=4, allow_text_frame=False):
         with self.lock:
@@ -643,17 +687,21 @@ class Console(Node):
                                       'xyz_mm': [v * 1000 for v in xyz], 'frame': frame, 'view': view})
             return {'count': len(self.cloud_clicks)}
 
-    def detection(self):
-        cup = self.cup
-        if not cup or time.monotonic() - cup[0] > 3:
-            raise Unavailable('正在等待现有杯子定位和分割数据')
-        msg = cup[1]
+    def detection(self, target='cup'):
+        if target not in ('cup', 'chips'):
+            raise ValueError('未知抓取目标')
+        detected = self.cup if target == 'cup' else self.chips
+        target_label = '杯子' if target == 'cup' else '薯片'
+        if not detected or time.monotonic() - detected[0] > 30:
+            raise Unavailable(f'正在等待{target_label}定位和分割数据')
+        msg = detected[1]
         frame_id = stamp_key(msg.header.stamp)
         with self.lock:
-            image = next((mask for mask in reversed(self.masks)
+            masks = self.masks if target == 'cup' else self.chips_masks
+            image = next((mask for mask in reversed(masks)
                           if stamp_key(mask.header.stamp) == frame_id), None)
         if image is None:
-            raise Unavailable('定位和分割帧尚未对齐，请重试')
+            raise Unavailable(f'{target_label}定位和分割帧尚未对齐，请重试')
         frame = self.frame(frame_id)
         if msg.header.frame_id != BASE_FRAME:
             raise Unavailable('检测坐标系与机械臂基座不一致')
@@ -703,23 +751,39 @@ class Console(Node):
         with self.lock:
             pickplace = json.loads(json.dumps(self.pickplace_state))
             cup_task = self.cup_task
+            chips_task = self.chips_task
             cup_start_requested = self.cup_start_requested
+            chips_start_requested = self.chips_start_requested
             cup_scan = self.cup_scan
+            chips_scan = self.chips_scan
         cup_state = cup_task[1] if cup_task and now - cup_task[0] < 2 else None
+        chips_state = chips_task[1] if chips_task and now - chips_task[0] < 2 else None
         cup_active = cup_start_requested or (
             (cup_state['phase'] not in ('WAIT_POSES', 'DONE', 'FAILED')) if cup_state
             else 'cup_grasp_executor' in nodes)
+        chips_active = chips_start_requested or (
+            (chips_state['phase'] not in ('WAIT_POSES', 'DONE', 'FAILED')) if chips_state
+            else 'chips_grasp_executor' in nodes)
+        cup_scan_state = cup_scan[1] if cup_scan and now - cup_scan[0] < 120 else None
+        chips_scan_state = chips_scan[1] if chips_scan and now - chips_scan[0] < 120 else None
+        chips_object = self.chips_config['object']
+        chips_grasp = self.chips_config['grasp']
         state = {'camera': cameras['fixed'], 'cameras': cameras,
-                'detection': bool(cup and now - cup[0] < 3),
+                'detection': bool((cup and now - cup[0] < 30) or
+                                  (self.chips and now - self.chips[0] < 30)),
                 'arm': bool(joint_state and now - joint_state[0] < 2),
                 'moveit': self.planner.service_is_ready(), 'gripper': self.hand.server_is_ready(),
                 'gripper_move': self.hand_move.server_is_ready(),
-                'task_active': cup_active,
+                'task_active': cup_active or chips_active,
                 'cup_task': cup_state,
+                'chips_task': chips_state,
                 'cup_reset_ready': self.cup_reset.service_is_ready(),
+                'chips_reset_ready': self.chips_reset.service_is_ready(),
+                'chips_scan_ready': self.chips_scan_client.service_is_ready(),
                 'emergency_stop_latched': self.emergency_stop_latched,
                 'emergency_stop_ready': self.emergency_stop_client.service_is_ready(),
-                'cup_scan': (cup_scan[1] if cup_scan and now - cup_scan[0] < 120 else None),
+                'cup_scan': cup_scan_state,
+                'chips_scan': chips_scan_state,
                 'cup_defaults': {
                     'height_mm': float(self.cup_config['height_m']) * 1000,
                     'diameter_mm': float(self.cup_config['diameter_m']) * 1000,
@@ -727,6 +791,16 @@ class Console(Node):
                     'pregrasp_height_mm': float(self.cup_config['pregrasp_height_m']) * 1000,
                     'lift_height_mm': float(self.cup_config['lift_height_m']) * 1000,
                     'gripper_width_mm': float(self.cup_config['grasp_width_m']) * 1000,
+                },
+                'chips_defaults': {
+                    'length_mm': round(float(chips_object['length_m']) * 1000, 1),
+                    'width_mm': round(float(chips_object['width_m']) * 1000, 1),
+                    'thickness_mm': round(float(chips_object['thickness_m']) * 1000, 1),
+                    'center_z_mm': round(float(chips_object['center_z_m']) * 1000, 1),
+                    'gripper_width_mm': round(float(chips_grasp['opening_m']) * 1000, 1),
+                    'pregrasp_distance_mm': round(
+                        float(chips_grasp['pregrasp_distance_m']) * 1000, 1),
+                    'lift_height_mm': round(float(chips_grasp['lift_height_m']) * 1000, 1),
                 },
                 'pickplace_active': pickplace.get('running', False),
                 'pickplace': pickplace,
@@ -764,71 +838,216 @@ class Console(Node):
             self.last_status = current
         return state
 
-    def request_cup_scan(self):
+    def request_cup_scan(self, target='cup'):
+        if target not in ('cup', 'chips'):
+            raise ValueError('未知抓取目标')
+        target_label = '杯子' if target == 'cup' else '薯片'
         status = self.status()
         if status['task_active'] or status['pickplace_active']:
             raise Unavailable('抓取任务进行中，不能重新扫描')
         if not status['camera']:
             raise Unavailable('固定相机没有新鲜 RGB-D 画面')
-        if not self.cup_scan_client.service_is_ready():
-            raise Unavailable('杯子检测服务尚未就绪')
-        future = self.cup_scan_client.call_async(Trigger.Request())
+        scan_client = self.cup_scan_client if target == 'cup' else self.chips_scan_client
+        if not scan_client.service_is_ready():
+            raise Unavailable(f'{target_label}检测服务尚未就绪')
+        future = scan_client.call_async(Trigger.Request())
         response = self.wait(future, 4)
         if not response.success:
             raise Unavailable(response.message)
         try:
             request_id = int(response.message)
         except ValueError as exc:
-            raise Unavailable('杯子检测服务返回了无效请求编号') from exc
-        self.add_log('收到手动识别杯子请求')
+            raise Unavailable(f'{target_label}检测服务返回了无效请求编号') from exc
+        self.add_log(f'收到手动识别{target_label}请求')
         return {'request_id': request_id, 'state': 'queued',
-                'message': '已请求下一帧固定相机画面进行杯子检测'}
+                'message': f'已请求下一帧固定相机画面进行{target_label}检测'}
 
-    def reset_cup_grasp(self):
-        if not self.cup_reset.service_is_ready():
-            raise Unavailable('抓杯复位接口离线')
-        response = self.wait(self.cup_reset.call_async(Trigger.Request()), 4)
+    def reset_cup_grasp(self, target='cup'):
+        if target not in ('cup', 'chips'):
+            raise ValueError('未知抓取目标')
+        target_label = '杯子' if target == 'cup' else '薯片'
+        reset_client = self.cup_reset if target == 'cup' else self.chips_reset
+        task_attr = f'{target}_task'
+        run_attr = f'{target}_run'
+        requested_attr = f'{target}_start_requested'
+        if not reset_client.service_is_ready():
+            raise Unavailable(f'{target_label}抓取复位接口离线')
+        response = self.wait(reset_client.call_async(Trigger.Request()), 4)
         if not response.success:
             raise Unavailable(response.message)
         with self.lock:
-            self.cup_run = None
-            self.cup_start_requested = False
-        self.add_log('抓杯执行器已复位，可以重新识别')
-        return {'message': response.message}
+            setattr(self, run_attr, None)
+            setattr(self, requested_attr, False)
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            with self.lock:
+                task_entry = getattr(self, task_attr)
+                task = task_entry[1] if task_entry else None
+            if task and task.get('phase') == 'WAIT_POSES':
+                break
+            time.sleep(0.05)
+        request_id = None
+        scan_error = None
+        try:
+            request_id = self.request_cup_scan(target)['request_id']
+        except Unavailable as exc:
+            scan_error = str(exc)
+            self.add_log(f'{target_label}抓取已复位，但自动识别未启动：{exc}', 'WARN')
+        else:
+            self.add_log(f'{target_label}抓取执行器已复位，已自动刷新并识别')
+        return {'message': response.message, 'request_id': request_id,
+                'scan_error': scan_error}
+
+    @staticmethod
+    def _width_value(value, label):
+        try:
+            width = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f'{label}必须是有限毫米数') from exc
+        if not np.isfinite(width) or width <= 0:
+            raise ValueError(f'{label}必须是正数')
+        return width
+
+    def estimate_gripper_width_mm(self, body):
+        """Estimate a parallel-jaw opening from a selected RGB-D box.
+
+        Candidate generators can provide ``estimated_gripper_width_mm`` directly.
+        The RGB-D fallback uses the robust planar extent of the selected object
+        region and adds a small clearance margin.
+        """
+        supplied = body.get('estimated_gripper_width_mm')
+        if supplied is not None:
+            return self._width_value(supplied, '估计夹爪开口')
+        box = body.get('box')
+        frame_id = body.get('image_frame')
+        mask_payload = body.get('mask_png_base64')
+        if not isinstance(box, (list, tuple)) or len(box) != 4 or not frame_id or not mask_payload:
+            return None
+        try:
+            frame = self.frame(str(frame_id), max_age=30, allow_text_frame=True)
+            transform = self.transform(frame)
+            encoded_mask = base64.b64decode(mask_payload, validate=True)
+            mask = cv2.imdecode(np.frombuffer(encoded_mask, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+            if mask is None or mask.shape != frame['depth'].shape:
+                return None
+            x, y, width, height = [float(value) for value in box]
+            if width <= 0 or height <= 0:
+                return None
+            x0 = max(0, int(round(x)))
+            y0 = max(0, int(round(y)))
+            x1 = min(frame['depth'].shape[1], int(round(x + width)))
+            y1 = min(frame['depth'].shape[0], int(round(y + height)))
+            if x1 <= x0 or y1 <= y0:
+                return None
+            depth_mm = frame['depth'][y0:y1, x0:x1] * 1000.0
+            mask_region = mask[y0:y1, x0:x1] > 0
+            valid = (mask_region & np.isfinite(depth_mm) &
+                     (depth_mm > 50) & (depth_mm < 2000))
+            rows, cols = np.where(valid)
+            if len(rows) < 30:
+                return None
+            z = depth_mm[rows, cols]
+            k = frame['k']
+            u = cols + x0
+            v = rows + y0
+            camera = np.column_stack(((u - k[0, 2]) / k[0, 0] * z,
+                                      (v - k[1, 2]) / k[1, 1] * z,
+                                      z)) / 1000.0
+            rotation, translation = transform
+            points = camera @ rotation.T + translation
+            planar = points[:, :2] - np.mean(points[:, :2], axis=0)
+            _, _, axes = np.linalg.svd(planar, full_matrices=False)
+            projected = planar @ axes.T
+            spans = np.percentile(projected, 95, axis=0) - np.percentile(projected, 5, axis=0)
+            estimate = float(np.min(spans) * 1000.0 + 8.0)
+            self.add_log(f'根据目标 RGB-D 范围估计夹爪开口 {estimate:.1f} mm')
+            return estimate
+        except (Unavailable, ValueError, TypeError, IndexError, np.linalg.LinAlgError):
+            return None
+
+    def resolve_gripper_width_mm(self, body, target='cup'):
+        explicit = body.get('gripper_width_mm')
+        if explicit is not None:
+            return self._width_value(explicit, '夹爪开口')
+        if target == 'cup':
+            return self._width_value(
+                float(self.cup_config['grasp_width_m']) * 1000, '杯子默认开口')
+        if target == 'chips':
+            return self._width_value(
+                float(self.chips_config['grasp']['opening_m']) * 1000,
+                '薯片默认开口')
+        estimated = self.estimate_gripper_width_mm(body)
+        if estimated is not None:
+            return estimated
+        raise Unavailable('未提供夹爪开口，且当前目标没有可用的估计值')
+
+    def estimate_gripper_width(self, body):
+        width = self.resolve_gripper_width_mm(body, body.get('target', 'object'))
+        maximum = float(self.gripper_config['maximum_width']) * 1000
+        if width > maximum:
+            raise Unavailable(f'估计夹爪开口 {width:.1f} mm 超过设备上限 {maximum:.1f} mm')
+        if body.get('gripper_width_mm') is not None:
+            source = 'specified'
+        elif body.get('estimated_gripper_width_mm') is not None:
+            source = 'candidate'
+        elif body.get('target') == 'cup':
+            source = 'cup_config'
+        else:
+            source = 'rgbd_mask'
+        return {'width_mm': round(width, 1), 'source': source}
 
     def start_cup_grasp(self, body):
-        if body.get('target') != 'cup':
-            raise ValueError('抓取目标必须是 cup（杯子）')
+        target = str(body.get('target', 'cup'))
+        if target not in ('cup', 'chips'):
+            raise ValueError('未知抓取目标')
+        target_label = '杯子' if target == 'cup' else '薯片'
+        is_cup = target == 'cup'
+        executor_start = self.cup_start if is_cup else self.chips_start
+        executor_parameters = self.cup_parameters if is_cup else self.chips_parameters
+        task_state_key = f'{target}_task'
+        start_requested_key = f'{target}_start_requested'
+        run_key = f'{target}_run'
+        if is_cup:
+            pregrasp_default = float(self.cup_config['pregrasp_height_m'])
+            lift_default = float(self.cup_config['lift_height_m'])
+        else:
+            profile = self.chips_config['grasp']
+            pregrasp_default = float(profile['pregrasp_distance_m'])
+            lift_default = float(profile['lift_height_m'])
+        task_mode = str(body.get('task_mode', '')).strip().lower()
+        if not task_mode:
+            task_mode = 'return' if body.get('return_to_start') else 'grasp'
+        if task_mode not in ('grasp', 'return', 'place'):
+            raise ValueError('未知抓取任务模式')
         try:
-            position_values = body.get('position_mm')
-            if position_values is None:
-                current_task = self.status()['cup_task']
-                position_values = [coordinate * 1000
-                                   for coordinate in current_task['point']['xyz']]
-            position_mm = np.asarray(position_values, dtype=float)
-            quaternion = np.asarray(body.get(
-                'orientation_xyzw', self.cup_config['grasp_orientation_xyzw']), dtype=float)
+            current_task = self.status()[task_state_key]
+            if not current_task or not current_task.get('point'):
+                raise Unavailable('请先识别目标并生成抓取位姿')
+            point = current_task['point']
+            position_mm = np.asarray(point['xyz'], dtype=float) * 1000
             pregrasp_mm = float(body.get(
-                'pregrasp_height_mm', self.cup_config['pregrasp_height_m'] * 1000))
+                'pregrasp_height_mm', pregrasp_default * 1000))
             lift_mm = float(body.get(
-                'lift_height_mm', self.cup_config['lift_height_m'] * 1000))
-            gripper_width_mm = float(body.get(
-                'gripper_width_mm', self.cup_config['grasp_width_m'] * 1000))
+                'lift_height_mm', lift_default * 1000))
+            gripper_width_mm = self.resolve_gripper_width_mm(body, target)
+            placement_values = body.get('placement_mm')
+            placement_mm = (np.asarray(placement_values, dtype=float)
+                            if placement_values is not None else None)
+        except Unavailable:
+            raise
         except (KeyError, TypeError, ValueError) as exc:
-            raise ValueError('请提供抓取 XYZ、四元数、预抓取/抬升高度和夹爪开口') from exc
+            raise ValueError('抓取位姿或夹爪开口参数无效') from exc
         if position_mm.shape != (3,) or not np.isfinite(position_mm).all() or np.max(np.abs(position_mm)) > 2000:
             raise ValueError('抓取位置必须是有效的毫米坐标，且每轴绝对值不超过 2000 mm')
-        if quaternion.shape != (4,) or not np.isfinite(quaternion).all():
-            raise ValueError('抓取方向必须是有限的 XYZW 四元数')
-        quaternion_norm = np.linalg.norm(quaternion)
-        if quaternion_norm < 1e-6:
-            raise ValueError('抓取四元数不能为零')
-        quaternion /= quaternion_norm
         if not 0 < pregrasp_mm <= 1000 or not 0 < lift_mm <= 1000:
             raise ValueError('预抓取和抬升高度须在 0–1000 mm 范围内')
         maximum_width_mm = float(self.gripper_config['maximum_width']) * 1000
         if not 0 < gripper_width_mm <= maximum_width_mm:
             raise ValueError(f'夹爪开口须在 0–{maximum_width_mm:.1f} mm 范围内')
+        if task_mode == 'place':
+            if (placement_mm is None or placement_mm.shape != (3,) or
+                    not np.isfinite(placement_mm).all() or np.max(np.abs(placement_mm)) > 2000):
+                raise ValueError('放置任务需要有效的基座系 XYZ 目标位置')
         if not self.pickplace_lock.acquire(blocking=False):
             raise Unavailable('A→B 抓放正在执行')
         try:
@@ -837,73 +1056,75 @@ class Console(Node):
             try:
                 status = self.status()
                 if status['task_active']:
-                    raise Unavailable('杯子抓取任务已启动')
+                    raise Unavailable(f'{target_label}抓取任务已启动')
                 if status.get('target_motion_active'):
                     raise Unavailable('指定末端位姿运动占用机械臂')
                 if not status['arm']:
                     raise Unavailable('等待机械臂关节状态')
-                if not self.cup_start.service_is_ready():
-                    raise Unavailable('抓杯执行器离线')
-                if not self.cup_parameters.service_is_ready():
-                    raise Unavailable('抓杯位姿配置接口离线')
-                cup_task = status['cup_task']
-                if not cup_task or not cup_task['ready']:
-                    raise Unavailable((cup_task and cup_task['reason']) or '抓杯执行器未就绪')
+                if not executor_start.service_is_ready():
+                    raise Unavailable(f'{target_label}抓取执行器离线')
+                if not executor_parameters.service_is_ready():
+                    raise Unavailable(f'{target_label}抓取参数接口离线')
+                object_task = status[task_state_key]
+                if not object_task or not object_task['ready']:
+                    raise Unavailable(
+                        (object_task and object_task['reason']) or
+                        f'{target_label}抓取执行器未就绪')
                 parameters = {
-                    'manual_pose_enabled': True,
-                    'manual_grasp_x': float(position_mm[0]) / 1000,
-                    'manual_grasp_y': float(position_mm[1]) / 1000,
-                    'manual_grasp_z': float(position_mm[2]) / 1000,
-                    'manual_grasp_qx': float(quaternion[0]),
-                    'manual_grasp_qy': float(quaternion[1]),
-                    'manual_grasp_qz': float(quaternion[2]),
-                    'manual_grasp_qw': float(quaternion[3]),
+                    'manual_pose_enabled': False,
                     'manual_pregrasp_height': pregrasp_mm / 1000,
                     'manual_lift_height': lift_mm / 1000,
                     'grasp_width': gripper_width_mm / 1000,
-                    'return_to_start': bool(body.get('return_to_start', False)),
+                    'return_to_start': task_mode == 'return',
+                    'manual_place_enabled': task_mode == 'place',
+                    'manual_place_x': float(placement_mm[0]) / 1000 if placement_mm is not None else 0.0,
+                    'manual_place_y': float(placement_mm[1]) / 1000 if placement_mm is not None else 0.0,
+                    'manual_place_z': float(placement_mm[2]) / 1000 if placement_mm is not None else 0.0,
                 }
                 parameter_request = SetParameters.Request()
                 parameter_request.parameters = [
                     Parameter(name=name, value=value).to_parameter_msg()
                     for name, value in parameters.items()]
                 parameter_response = self.wait(
-                    self.cup_parameters.call_async(parameter_request), 4)
+                    executor_parameters.call_async(parameter_request), 4)
                 failed = next((result for result in parameter_response.results
                                if not result.successful), None)
                 if failed:
                     raise Unavailable(f'抓取位姿配置未被执行器接受：{failed.reason}')
                 initial_pose, _ = self.current_flange_pose()
                 with self.lock:
-                    self.cup_start_requested = True
-                    self.cup_run = {
+                    setattr(self, start_requested_key, True)
+                    setattr(self, run_key, {
                         'started': time.monotonic(),
                         'initial_pose': initial_pose.copy(),
                         'logged': False,
-                    }
+                    })
                 try:
-                    future = self.cup_start.call_async(Trigger.Request())
+                    future = executor_start.call_async(Trigger.Request())
                 except Exception:
                     with self.lock:
-                        self.cup_start_requested = False
+                        setattr(self, start_requested_key, False)
                     raise
-                future.add_done_callback(self._cup_start_result)
+                future.add_done_callback(
+                    lambda result: self._object_start_result(result, target))
                 response = self.wait(future, 4)
                 if not response.success:
                     with self.lock:
-                        self.cup_start_requested = False
-                        self.cup_run = None
+                        setattr(self, start_requested_key, False)
+                        setattr(self, run_key, None)
                     raise Unavailable(response.message)
                 initial_text = ', '.join(f'{value * 1000:.1f}' for value in initial_pose)
-                return_text = '，抓取后将携杯返回初始末端位置' if parameters['return_to_start'] else ''
-                self.add_log(f'抓杯任务开始 · 末端初始 XYZ [{initial_text}] mm{return_text}')
+                return_text = f'，抓取后将携{target_label}返回初始末端位置' if parameters['return_to_start'] else ''
+                self.add_log(
+                    f'抓取{target_label}任务开始 · 末端初始 XYZ '
+                    f'[{initial_text}] mm{return_text}')
                 return {'message': response.message}
             finally:
                 self.gripper_lock.release()
         finally:
             self.pickplace_lock.release()
 
-    def _cup_start_result(self, future):
+    def _object_start_result(self, future, target):
         try:
             response = future.result()
             if response.success:
@@ -912,7 +1133,7 @@ class Console(Node):
         except Exception:
             pass
         with self.lock:
-            self.cup_start_requested = False
+            setattr(self, f'{target}_start_requested', False)
 
     def detector_is_up(self, timeout_ms=600):
         with zmq.Context.instance().socket(zmq.REQ) as socket:
@@ -1751,6 +1972,11 @@ class Console(Node):
                 self.cup_emergency_stop.call_async(Trigger.Request()), 2)
             if not cup_response.success:
                 self.add_log(f'抓杯任务取消未确认：{cup_response.message}', 'ERROR')
+        if self.chips_emergency_stop.service_is_ready():
+            chips_response = self.wait(
+                self.chips_emergency_stop.call_async(Trigger.Request()), 2)
+            if not chips_response.success:
+                self.add_log(f'薯片抓取任务取消未确认：{chips_response.message}', 'ERROR')
         self.add_log(f'全局急停已触发：{response.message}', 'ERROR')
         return {'ok': True, 'message': response.message}
 
@@ -1762,7 +1988,7 @@ class Console(Node):
         if not response.success:
             raise Unavailable(response.message)
         self.emergency_stop_latched = False
-        self.add_log('软件急停锁定已解除。杯子抓取任务如处于失败状态，需在抓杯页单独复位。',
+        self.add_log('软件急停锁定已解除。抓取执行器如处于失败状态，需在对应任务页单独复位。',
                      'WARN')
         return {'ok': True, 'message': response.message}
 
@@ -1957,19 +2183,24 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/vision/status':
                 return self.write_json(200, node.detector_service_status())
             if path == '/api/cup-grasp/scan-status':
-                state = node.status()['cup_scan']
+                target = parse_qs(url.query).get('target', ['cup'])[0]
+                key = 'chips_scan' if target == 'chips' else 'cup_scan'
+                state = node.status()[key]
                 return self.write_json(200, state or {'state': 'idle'})
             if path == '/api/pickplace/status':
                 return self.write_json(200, node.pickplace_state)
-            reads = {'/api/status': node.status, '/api/detection': node.detection,
+            reads = {'/api/status': node.status,
                      '/api/target-motion/current-tcp': node.current_rotation_tcp}
             if path in reads:
                 return self.write_json(200, reads[path]())
+            if path == '/api/detection':
+                target = parse_qs(url.query).get('target', ['cup'])[0]
+                return self.write_json(200, node.detection(target))
         if method == 'POST':
             if self.headers.get('Origin') != f'http://{self.headers.get("Host")}':
                 return self.write_json(403, {'error': '请从本机控制台页面发起操作'})
             length = int(self.headers.get('Content-Length', '0'))
-            if not 0 < length <= 4096:
+            if not 0 < length <= 2_000_000:
                 raise ValueError('请求数据长度无效')
             body = json.loads(self.rfile.read(length))
             if not isinstance(body, dict):
@@ -1992,9 +2223,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/cup-grasp/start':
                 return self.write_json(200, node.start_cup_grasp(body))
             if path == '/api/cup-grasp/scan':
-                return self.write_json(200, node.request_cup_scan())
+                return self.write_json(200, node.request_cup_scan(body.get('target', 'cup')))
             if path == '/api/cup-grasp/reset':
-                return self.write_json(200, node.reset_cup_grasp())
+                return self.write_json(200, node.reset_cup_grasp(body.get('target', 'cup')))
             if path == '/api/pickplace/execute':
                 return self.write_json(200, node.execute_pickplace(body))
             if path == '/api/pickplace/estop':
@@ -2010,6 +2241,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/gripper':
                 return self.write_json(200, node.gripper(
                     body['command'], body.get('position_mm'), body.get('force_n')))
+            if path == '/api/gripper/estimate-width':
+                return self.write_json(200, node.estimate_gripper_width(body))
         return self.write_json(404, {'error': '接口不存在'})
 
     def handle_request(self, method):

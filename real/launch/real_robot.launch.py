@@ -29,6 +29,9 @@ def generate_launch_description():
         profile_path = os.path.join(config_dir, 'real_robot.example.yaml')
     with open(profile_path, encoding='utf-8') as profile_file:
         profile = yaml.safe_load(profile_file)
+    chips_profile_path = os.path.join(config_dir, 'chips_grasp.yaml')
+    with open(chips_profile_path, encoding='utf-8') as chips_file:
+        chips_profile = yaml.safe_load(chips_file)
 
     robot = profile['robot']
     camera = profile['camera']
@@ -36,6 +39,8 @@ def generate_launch_description():
     moveit_profile = profile.get('moveit', {})
     tcp = profile['workcell']['tcp_and_payload']
     cup = profile['workcell']['cup_geometry']
+    chips_object = chips_profile['object']
+    chips_grasp = chips_profile['grasp']
     gripper = profile['gripper']
     expected_distro = profile['expected_ros_distro']
 
@@ -101,6 +106,8 @@ def generate_launch_description():
             'use_sim_time': 'false',
             'auto_start': 'false',
             'joint_state_topic': '/franka/joint_states',
+            'pose_timeout_seconds': LaunchConfiguration('cup_pose_timeout_seconds'),
+            'grasp_planner': LaunchConfiguration('grasp_planner'),
             'end_effector_link': moveit_profile.get('end_effector_link', 'fr3_link8'),
             'attachment_link': moveit_profile.get('attachment_link', 'fr3_link8'),
             'touch_links': moveit_profile.get('touch_links', 'fr3_link8'),
@@ -115,6 +122,50 @@ def generate_launch_description():
             'cup_radius': LaunchConfiguration('cup_radius'),
             'grasp_width': LaunchConfiguration('grasp_width'),
             'gripper_open_width': str(gripper['maximum_width']),
+        }.items(),
+        condition=IfCondition(LaunchConfiguration('start_grasp_executor')),
+    )
+
+    chips_pose_generator = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(
+            os.path.join(package_share, 'launch', 'chips_grasp_pose.launch.py')),
+    )
+
+    chips_task_coordinator = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(
+            os.path.join(package_share, 'launch', 'task_coordinator.launch.py')),
+        launch_arguments={
+            'use_sim_time': 'false',
+            'auto_start': 'false',
+            'joint_state_topic': '/franka/joint_states',
+            'pose_timeout_seconds': LaunchConfiguration('cup_pose_timeout_seconds'),
+            'grasp_planner': LaunchConfiguration('grasp_planner'),
+            'end_effector_link': moveit_profile.get('end_effector_link', 'fr3_link8'),
+            'attachment_link': moveit_profile.get('attachment_link', 'fr3_link8'),
+            'touch_links': moveit_profile.get('touch_links', 'fr3_link8'),
+            'tcp_x': str(tcp['translation_m'][0]),
+            'tcp_y': str(tcp['translation_m'][1]),
+            'tcp_z': str(tcp['translation_m'][2]),
+            'tcp_qx': str(tcp['quaternion_xyzw'][0]),
+            'tcp_qy': str(tcp['quaternion_xyzw'][1]),
+            'tcp_qz': str(tcp['quaternion_xyzw'][2]),
+            'tcp_qw': str(tcp['quaternion_xyzw'][3]),
+            'cup_height': str(chips_object['thickness_m']),
+            'cup_radius': str(chips_object['width_m'] / 2.0),
+            'grasp_width': str(chips_grasp['opening_m']),
+            'gripper_open_width': str(gripper['maximum_width']),
+            'node_name': 'chips_grasp_executor',
+            'object_name': '薯片包装',
+            'collision_shape': 'box',
+            'object_length': str(chips_object['length_m']),
+            'object_width': str(chips_object['width_m']),
+            'collision_object_id': 'chips_package',
+            'table_collision_id': 'work_table_top',
+            'object_pose_topic': '/perception/chips_pose',
+            'pregrasp_topic': '/grasp/chips/pregrasp_pose',
+            'grasp_topic': '/grasp/chips/grasp_pose',
+            'lift_topic': '/grasp/chips/lift_pose',
+            'detection_status_topic': '/perception/chips_detection_status',
         }.items(),
         condition=IfCondition(LaunchConfiguration('start_grasp_executor')),
     )
@@ -244,6 +295,23 @@ def generate_launch_description():
             q_norm = math.sqrt(sum(float(value) ** 2 for value in quaternion))
             if abs(q_norm - 1.0) > 0.01:
                 raise RuntimeError('The flange-to-TCP quaternion must be normalized')
+            chip_dimensions = [chips_object.get(name) for name in (
+                'length_m', 'width_m', 'thickness_m', 'center_z_m')]
+            chip_values = [chips_grasp.get(name) for name in (
+                'opening_m', 'pregrasp_distance_m', 'lift_height_m')]
+            if (not all(value is not None and math.isfinite(float(value))
+                        for value in chip_dimensions + chip_values) or
+                    min(float(value) for value in chip_dimensions[:3] + chip_values) <= 0.0):
+                raise RuntimeError('Chips dimensions and grasp values must be finite and positive')
+            if float(chips_grasp['opening_m']) >= float(chips_object['width_m']):
+                raise RuntimeError('Chips grasp opening must be smaller than the package width')
+            if float(chips_grasp['opening_m']) > float(profile['gripper']['maximum_width']):
+                raise RuntimeError('Chips grasp opening exceeds the configured gripper width')
+            chips_orientation = chips_grasp.get('orientation_xyzw', [])
+            if (len(chips_orientation) != 4 or
+                    not all(math.isfinite(float(value)) for value in chips_orientation) or
+                    abs(math.sqrt(sum(float(value) ** 2 for value in chips_orientation)) - 1.0) > 0.01):
+                raise RuntimeError('Chips grasp orientation must be a normalized XYZW quaternion')
         if publish_tf:
             frame = LaunchConfiguration('camera_frame').perform(context).strip()
             values = [float(LaunchConfiguration(name).perform(context)) for name in (
@@ -264,6 +332,9 @@ def generate_launch_description():
         DeclareLaunchArgument('motion_controller', default_value=robot['motion_controller']),
         DeclareLaunchArgument('start_moveit', default_value='false'),
         DeclareLaunchArgument('start_grasp_executor', default_value='false'),
+        DeclareLaunchArgument('grasp_planner', default_value='grasps_rrtstar',
+                              choices=['grasps_rrtstar', 'rrtconnect']),
+        DeclareLaunchArgument('cup_pose_timeout_seconds', default_value='300.0'),
         DeclareLaunchArgument('enable_motion', default_value='false'),
         DeclareLaunchArgument('enable_gripper', default_value='false'),
         DeclareLaunchArgument('start_ui', default_value='false'),
@@ -332,10 +403,12 @@ def generate_launch_description():
                 'cup_height': LaunchConfiguration('cup_height'),
             }.items(),
         ),
+        chips_pose_generator,
         franka_driver,
         spawn_motion_controller,
         move_group,
         real_gripper_adapter,
         task_coordinator,
+        chips_task_coordinator,
         workbench,
     ])

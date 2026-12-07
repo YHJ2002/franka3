@@ -192,6 +192,8 @@ def generate_launch_description():
             'use_sim_time': 'true',
             'auto_start': LaunchConfiguration('auto_start'),
             'joint_state_topic': '/joint_states',
+            'pose_timeout_seconds': '300.0',
+            'grasp_planner': 'grasps_rrtstar',
         }),
         spawn_robot,
         spawn_cup,

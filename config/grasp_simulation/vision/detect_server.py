@@ -174,6 +174,13 @@ OBJECT_CONFIGS: dict[str, ObjectConfig] = {
         instances       = 1,
         edge_margin     = 0.03,
     ),
+    "chips": ObjectConfig(
+        text_prompt     = "bag of potato chips.",
+        box_threshold   = 0.25,
+        text_threshold  = 0.20,
+        grasp_top_ratio = 1.0,
+        instances       = 1,
+    ),
     "blue cup": ObjectConfig(
         text_prompt     = "blue cup.",
         box_threshold   = 0.30,

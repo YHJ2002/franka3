@@ -22,8 +22,14 @@ from moveit_msgs.msg import (
     PlanningScene,
     PlanningSceneComponents,
     RobotState,
+    MoveItErrorCodes,
 )
-from moveit_msgs.srv import ApplyPlanningScene, GetCartesianPath, GetPlanningScene
+from moveit_msgs.srv import (
+    ApplyPlanningScene,
+    GetCartesianPath,
+    GetPlanningScene,
+    GetPositionIK,
+)
 from rclpy.action import ActionClient
 from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
@@ -40,15 +46,27 @@ class CupGraspExecutor(Node):
         super().__init__('cup_grasp_executor')
         self.declare_parameter('auto_start', False)
         self.declare_parameter('return_to_start', False)
+        self.declare_parameter('pose_timeout_seconds', 300.0)
+        self.declare_parameter('manual_place_enabled', False)
+        self.declare_parameter('manual_place_x', 0.0)
+        self.declare_parameter('manual_place_y', 0.0)
+        self.declare_parameter('manual_place_z', 0.0)
         self.declare_parameter('joint_state_topic', '/franka/joint_states')
         self.declare_parameter('return_joint_tolerance', 0.02)
+        self.declare_parameter('grasp_planner', 'grasps_rrtstar')
         self.declare_parameter('planning_time', 8.0)
         self.declare_parameter('position_tolerance', 0.012)
-        self.declare_parameter('grasp_width', 0.05324)
+        self.declare_parameter('grasp_width', 0.067)
         self.declare_parameter('gripper_open_width', 0.085)
         self.declare_parameter('gripper_max_effort', 20.0)
         self.declare_parameter('cup_height', 0.0566667)
         self.declare_parameter('cup_radius', 0.0266667)
+        self.declare_parameter('collision_shape', 'cylinder')
+        self.declare_parameter('object_length', 0.0)
+        self.declare_parameter('object_width', 0.0)
+        self.declare_parameter('object_name', 'cup')
+        self.declare_parameter('collision_object_id', 'plastic_cup')
+        self.declare_parameter('table_collision_id', 'work_table_top')
         self.declare_parameter('manual_pose_enabled', False)
         self.declare_parameter('manual_grasp_x', 0.0)
         self.declare_parameter('manual_grasp_y', 0.0)
@@ -75,6 +93,11 @@ class CupGraspExecutor(Node):
         self.pose_received_at = {}
         self.poses_locked = False
         self.return_joint_positions = None
+        self.place_enabled = False
+        self.grasp_candidates = []
+        self.grasp_candidate_index = 0
+        self.grasp_candidate_solutions = []
+        self.grasp_candidate_joint_positions = None
         self.joint_positions = None
         self.joint_state_received_at = None
         self.scene_cleanup_future = None
@@ -105,6 +128,7 @@ class CupGraspExecutor(Node):
         self.move_client = ActionClient(self, MoveGroup, '/move_action')
         self.cartesian_client = self.create_client(
             GetCartesianPath, '/compute_cartesian_path')
+        self.ik_client = self.create_client(GetPositionIK, '/compute_ik')
         self.arm_client = ActionClient(
             self, FollowJointTrajectory,
             '/robot/execute_trajectory')
@@ -195,10 +219,13 @@ class CupGraspExecutor(Node):
                 self.scene_cleanup_error = f'清理上次抓取场景失败：{exc}，请重试复位'
                 return self.scene_cleanup_error
             self.scene_cleanup_future = None
+        object_name = str(self.get_parameter('object_name').value)
         if len(self.poses) != 4:
-            return '等待杯子、预抓取、抓取和抬升位姿'
-        if time.monotonic() - min(self.pose_received_at.values()) > 10.0:
-            return '杯子位姿已过期，请重新识别杯子'
+            return f'等待{object_name}、预抓取、抓取和抬升位姿'
+        pose_timeout = float(self.get_parameter('pose_timeout_seconds').value)
+        if (not math.isfinite(pose_timeout) or pose_timeout <= 0.0 or
+                time.monotonic() - min(self.pose_received_at.values()) > pose_timeout):
+            return f'{object_name}位姿已过期，请重新识别'
         stamps = {(pose.header.stamp.sec, pose.header.stamp.nanosec)
                   for pose in self.poses.values()}
         if len(stamps) != 1:
@@ -206,6 +233,9 @@ class CupGraspExecutor(Node):
         if not (self.scene_client.service_is_ready() and self.move_client.server_is_ready()
                 and self.cartesian_client.service_is_ready()):
             return '等待 MoveIt 规划服务'
+        if (self.get_parameter('grasp_planner').value == 'grasps_rrtstar' and
+                not self.ik_client.service_is_ready()):
+            return '等待 MoveIt IK 与碰撞筛选服务'
         if not (self.arm_client.server_is_ready() and self.gripper_client.server_is_ready()
                 and self.gripper_move_client.server_is_ready()):
             return '等待机械臂和夹爪动作接口'
@@ -217,7 +247,8 @@ class CupGraspExecutor(Node):
         reason = self._start_problem() if phase == 'WAIT_POSES' else self.failure_message
         cup = self.poses.get('cup')
         point = None
-        if cup and (self.poses_locked or time.monotonic() - self.pose_received_at['cup'] <= 10.0):
+        pose_timeout = float(self.get_parameter('pose_timeout_seconds').value)
+        if cup and (self.poses_locked or time.monotonic() - self.pose_received_at['cup'] <= pose_timeout):
             position = cup.pose.position
             point = {'xyz': [position.x, position.y, position.z], 'frame': cup.header.frame_id}
         self.status_pub.publish(String(data=json.dumps({
@@ -238,11 +269,12 @@ class CupGraspExecutor(Node):
                     self._apply_manual_grasp_pose()
                 self._begin_grasp()
             except Exception as exc:
-                self._stop(f'Could not start cup grasp: {exc}')
+                self._stop(
+                    f'Could not start {self.get_parameter("object_name").value} grasp: {exc}')
                 response.message = self.failure_message
             else:
                 response.success = True
-                response.message = '原有杯子抓取流程已启动'
+                response.message = f'{self.get_parameter("object_name").value}抓取流程已启动'
         self._publish_status()
         return response
 
@@ -262,6 +294,9 @@ class CupGraspExecutor(Node):
         self.poses.clear()
         self.pose_received_at.clear()
         self.return_joint_positions = None
+        self.place_enabled = False
+        self.grasp_candidates.clear()
+        self.grasp_candidate_solutions.clear()
         self.failed = False
         self.emergency_stopped = False
         self.failure_message = ''
@@ -289,14 +324,16 @@ class CupGraspExecutor(Node):
             request.scene.is_diff = True
             request.scene.robot_state.is_diff = True
             world_ids = {item.id for item in scene.world.collision_objects}
-            for object_id in ('plastic_cup', 'work_table_top'):
+            collision_object_id = str(self.get_parameter('collision_object_id').value)
+            table_collision_id = str(self.get_parameter('table_collision_id').value)
+            for object_id in (collision_object_id, table_collision_id):
                 if object_id in world_ids:
                     collision = CollisionObject()
                     collision.id = object_id
                     collision.operation = CollisionObject.REMOVE
                     request.scene.world.collision_objects.append(collision)
             for existing in scene.robot_state.attached_collision_objects:
-                if existing.object.id == 'plastic_cup':
+                if existing.object.id == collision_object_id:
                     attached = AttachedCollisionObject()
                     attached.link_name = existing.link_name
                     attached.object.id = existing.object.id
@@ -354,28 +391,39 @@ class CupGraspExecutor(Node):
             self._plan('pregrasp')
         elif self.phase == 'OPEN':
             self._hand(float(self.get_parameter('gripper_open_width').value), 'open')
+        elif self.phase == 'OPEN_PLACE':
+            self._hand(float(self.get_parameter('gripper_open_width').value), 'open')
         elif self.phase == 'GRASP':
             self._cartesian_plan('grasp')
         elif self.phase == 'CLOSE':
             self._hand(float(self.get_parameter('grasp_width').value), 'close')
         elif self.phase == 'LIFT':
-            self._plan('lift')
+            self._cartesian_plan('lift')
         elif self.phase == 'RETURN':
             self._plan('return')
+        elif self.phase == 'PLACE_PRE':
+            self._plan('place_pregrasp')
+        elif self.phase == 'PLACE':
+            self._cartesian_plan('place')
 
     def _begin_grasp(self):
         self.poses_locked = True
         self.phase = 'SCENE'
         self.return_joint_positions = None
-        if self.get_parameter('return_to_start').value:
+        self.place_enabled = bool(self.get_parameter('manual_place_enabled').value)
+        if self.place_enabled:
+            self._configure_placement_pose()
+        if (self.place_enabled or
+                self.get_parameter('return_to_start').value):
             self.return_joint_positions = self._fresh_joint_positions()
             initial_positions = ', '.join(
                 f'{self.return_joint_positions[name]:.3f}' for name in ARM_JOINT_NAMES)
             self.get_logger().info(
                 f'Locked initial FR3 joint positions for return: [{initial_positions}] rad')
         cup = self.poses['cup'].pose.position
+        object_name = str(self.get_parameter('object_name').value)
         self.get_logger().info(
-            f'Locked cup pose at [{cup.x:.3f}, {cup.y:.3f}, {cup.z:.3f}] in fr3_link0')
+            f'Locked {object_name} pose at [{cup.x:.3f}, {cup.y:.3f}, {cup.z:.3f}] in fr3_link0')
         request = ApplyPlanningScene.Request()
         request.scene.is_diff = True
         request.scene.robot_state.is_diff = True
@@ -384,6 +432,22 @@ class CupGraspExecutor(Node):
         self.in_flight = True
         future = self.scene_client.call_async(request)
         future.add_done_callback(self._scene_ready)
+
+    def _configure_placement_pose(self):
+        placement = copy.deepcopy(self.poses['grasp'])
+        placement.pose.position.x = float(self.get_parameter('manual_place_x').value)
+        placement.pose.position.y = float(self.get_parameter('manual_place_y').value)
+        placement.pose.position.z = float(self.get_parameter('manual_place_z').value)
+        values = [placement.pose.position.x, placement.pose.position.y,
+                  placement.pose.position.z]
+        if not all(math.isfinite(value) for value in values):
+            raise ValueError('放置位置必须是有限的 XYZ 坐标')
+        cup_height = float(self.get_parameter('cup_height').value)
+        pregrasp_height = float(self.get_parameter('manual_pregrasp_height').value)
+        place_pregrasp = copy.deepcopy(placement)
+        place_pregrasp.pose.position.z += cup_height * 0.5 + pregrasp_height
+        self.poses['place'] = placement
+        self.poses['place_pregrasp'] = place_pregrasp
 
     def _apply_manual_grasp_pose(self):
         values = [
@@ -425,7 +489,7 @@ class CupGraspExecutor(Node):
     def _table_collision(self, cup_center_z):
         table = CollisionObject()
         table.header.frame_id = 'fr3_link0'
-        table.id = 'work_table_top'
+        table.id = str(self.get_parameter('table_collision_id').value)
         box = SolidPrimitive()
         box.type = SolidPrimitive.BOX
         box.dimensions = [1.5, 1.0, 0.06]
@@ -439,16 +503,30 @@ class CupGraspExecutor(Node):
         return table
 
     def _cup_collision(self):
+        return self._cup_collision_at_pose(self.poses['cup'].pose)
+
+    def _cup_collision_at_pose(self, pose):
         cup = CollisionObject()
         cup.header.frame_id = 'fr3_link0'
-        cup.id = 'plastic_cup'
-        cylinder = SolidPrimitive()
-        cylinder.type = SolidPrimitive.CYLINDER
-        cylinder.dimensions = [
-            float(self.get_parameter('cup_height').value),
-            float(self.get_parameter('cup_radius').value)]
-        cup.primitives = [cylinder]
-        cup.primitive_poses = [copy.deepcopy(self.poses['cup'].pose)]
+        cup.id = str(self.get_parameter('collision_object_id').value)
+        shape = SolidPrimitive()
+        shape_name = str(self.get_parameter('collision_shape').value)
+        if shape_name == 'box':
+            shape.type = SolidPrimitive.BOX
+            shape.dimensions = [
+                float(self.get_parameter('object_length').value),
+                float(self.get_parameter('object_width').value),
+                float(self.get_parameter('cup_height').value),
+            ]
+        elif shape_name == 'cylinder':
+            shape.type = SolidPrimitive.CYLINDER
+            shape.dimensions = [
+                float(self.get_parameter('cup_height').value),
+                float(self.get_parameter('cup_radius').value)]
+        else:
+            raise ValueError(f'Unsupported grasp collision shape {shape_name!r}')
+        cup.primitives = [shape]
+        cup.primitive_poses = [copy.deepcopy(pose)]
         cup.operation = CollisionObject.ADD
         return cup
 
@@ -457,11 +535,129 @@ class CupGraspExecutor(Node):
         try:
             if not future.result().success:
                 raise RuntimeError('MoveIt rejected the tabletop collision scene')
+            self.get_logger().info(
+                f'Planning scene contains the tabletop and '
+                f'{self.get_parameter("object_name").value}')
+            if self.get_parameter('grasp_planner').value == 'grasps_rrtstar':
+                self._begin_grasp_candidate_evaluation()
+            else:
+                self.phase = 'PREGRASP'
         except Exception as exc:
-            self._stop(f'Could not set the planning scene: {exc}')
+            self._stop(f'Could not prepare the planning scene or grasp candidates: {exc}')
+
+    @staticmethod
+    def _quaternion_product(left, right):
+        ax, ay, az, aw = left
+        bx, by, bz, bw = right
+        return [aw * bx + ax * bw + ay * bz - az * by,
+                aw * by - ax * bz + ay * bw + az * bx,
+                aw * bz + ax * by - ay * bx + az * bw,
+                aw * bw - ax * bx - ay * by - az * bz]
+
+    def _begin_grasp_candidate_evaluation(self):
+        self.phase = 'GENERATE_GRASPS'
+        opening = float(self.get_parameter('grasp_width').value)
+        cup_diameter = 2.0 * float(self.get_parameter('cup_radius').value)
+        max_opening = float(self.get_parameter('gripper_open_width').value)
+        if (not math.isfinite(opening) or opening <= 0 or opening > max_opening or
+                opening >= cup_diameter):
+            self._stop('抓取开口目标必须大于 0、小于物体夹持跨度且不超过夹爪上限')
             return
-        self.get_logger().info('Planning scene contains the tabletop and cup')
-        self.phase = 'PREGRASP'
+        base = self.poses['grasp']
+        base_q = [base.pose.orientation.x, base.pose.orientation.y,
+                  base.pose.orientation.z, base.pose.orientation.w]
+        current = self._fresh_joint_positions()
+        self.grasp_candidate_joint_positions = current
+        self.grasp_candidates = []
+        self.grasp_candidate_solutions = []
+        self.grasp_candidate_index = 0
+        if self.get_parameter('collision_shape').value == 'box':
+            yaws = (0.0, math.pi)
+        else:
+            yaws = (0.0, math.pi / 2, math.pi, 3 * math.pi / 2)
+        for yaw in yaws:
+            yaw_q = [0.0, 0.0, math.sin(yaw * 0.5), math.cos(yaw * 0.5)]
+            grasp = copy.deepcopy(base)
+            q = self._quaternion_product(yaw_q, base_q)
+            (grasp.pose.orientation.x, grasp.pose.orientation.y,
+             grasp.pose.orientation.z, grasp.pose.orientation.w) = q
+            pregrasp = copy.deepcopy(self.poses['pregrasp'])
+            (pregrasp.pose.orientation.x, pregrasp.pose.orientation.y,
+             pregrasp.pose.orientation.z, pregrasp.pose.orientation.w) = q
+            lift = copy.deepcopy(self.poses['lift'])
+            (lift.pose.orientation.x, lift.pose.orientation.y,
+             lift.pose.orientation.z, lift.pose.orientation.w) = q
+            self.grasp_candidates.append((grasp, pregrasp, lift))
+        self.get_logger().info(
+            f'Generated {len(self.grasp_candidates)} geometry-constrained '
+            f'{self.get_parameter("object_name").value} grasp candidates')
+        self._evaluate_next_grasp_candidate()
+
+    def _evaluate_next_grasp_candidate(self):
+        if self.grasp_candidate_index >= len(self.grasp_candidates):
+            if not self.grasp_candidate_solutions:
+                self._stop('所有抓取候选均未通过 IK、碰撞或关节运动量筛选')
+                return
+            score, grasp, pregrasp, lift = min(
+                self.grasp_candidate_solutions, key=lambda candidate: candidate[0])
+            self.poses['grasp'] = grasp
+            self.poses['pregrasp'] = pregrasp
+            self.poses['lift'] = lift
+            if self.place_enabled:
+                for key in ('place', 'place_pregrasp'):
+                    (self.poses[key].pose.orientation.x,
+                     self.poses[key].pose.orientation.y,
+                     self.poses[key].pose.orientation.z,
+                     self.poses[key].pose.orientation.w) = (
+                         grasp.pose.orientation.x, grasp.pose.orientation.y,
+                         grasp.pose.orientation.z, grasp.pose.orientation.w)
+            self.get_logger().info(
+                f'Selected collision-free grasp candidate with joint-motion score {score:.4f}; '
+                f'gripper opening {float(self.get_parameter("grasp_width").value) * 1000:.1f} mm')
+            self.phase = 'PREGRASP'
+            return
+        _, pregrasp, _ = self.grasp_candidates[self.grasp_candidate_index]
+        target = self._tcp_target_as_flange(pregrasp)
+        request = GetPositionIK.Request()
+        ik = request.ik_request
+        ik.group_name = 'fr3_arm'
+        ik.ik_link_name = self.get_parameter('end_effector_link').value
+        ik.pose_stamped = target
+        ik.avoid_collisions = True
+        ik.timeout.sec = 1
+        ik.robot_state.is_diff = True
+        ik.robot_state.joint_state.name = list(ARM_JOINT_NAMES)
+        ik.robot_state.joint_state.position = [
+            self.grasp_candidate_joint_positions[name] for name in ARM_JOINT_NAMES]
+        self.in_flight = True
+        future = self.ik_client.call_async(request)
+        future.add_done_callback(self._grasp_candidate_ik_done)
+
+    def _grasp_candidate_ik_done(self, future):
+        self.in_flight = False
+        if self.emergency_stopped:
+            return
+        try:
+            result = future.result()
+            if result.error_code.val == MoveItErrorCodes.SUCCESS:
+                solution = dict(zip(result.solution.joint_state.name,
+                                    result.solution.joint_state.position))
+                if all(name in solution for name in ARM_JOINT_NAMES):
+                    deltas = [solution[name] - self.grasp_candidate_joint_positions[name]
+                              for name in ARM_JOINT_NAMES]
+                    score = sum(delta * delta for delta in deltas)
+                    grasp, pregrasp, lift = self.grasp_candidates[self.grasp_candidate_index]
+                    self.grasp_candidate_solutions.append(
+                        (score, grasp, pregrasp, lift))
+            else:
+                self.get_logger().info(
+                    f'Rejected grasp candidate {self.grasp_candidate_index + 1}: '
+                    f'IK/collision code {result.error_code.val}')
+        except Exception as exc:
+            self._stop(f'抓取候选 IK/碰撞筛选失败：{exc}')
+            return
+        self.grasp_candidate_index += 1
+        self._evaluate_next_grasp_candidate()
 
     def _plan(self, key):
         if not self.move_client.server_is_ready():
@@ -471,7 +667,7 @@ class CupGraspExecutor(Node):
         request = MotionPlanRequest()
         request.group_name = 'fr3_arm'
         request.pipeline_id = 'move_group'
-        request.planner_id = 'RRTConnectkConfigDefault'
+        request.planner_id = self._planner_id()
         request.allowed_planning_time = float(self.get_parameter('planning_time').value)
         request.num_planning_attempts = 5
         request.max_velocity_scaling_factor = 0.25
@@ -488,6 +684,14 @@ class CupGraspExecutor(Node):
         self.in_flight = True
         future = self.move_client.send_goal_async(goal)
         future.add_done_callback(lambda result: self._plan_accepted(result, key))
+
+    def _planner_id(self):
+        mode = str(self.get_parameter('grasp_planner').value).strip().lower()
+        if mode == 'rrtconnect':
+            return 'RRTConnectkConfigDefault'
+        if mode == 'grasps_rrtstar':
+            return 'RRTstarkConfigDefault'
+        raise ValueError(f'未知抓取规划模式：{mode}')
 
     def _joint_goal_constraints(self):
         if self.return_joint_positions is None:
@@ -662,9 +866,11 @@ class CupGraspExecutor(Node):
         if key == 'pregrasp':
             self.phase = 'OPEN'
             return
-        self.phase = {'grasp': 'CLOSE', 'lift': (
-            'RETURN' if self.return_joint_positions is not None else 'DONE'),
-            'return': 'DONE'}[key]
+        self.phase = {'grasp': 'CLOSE',
+                      'lift': ('PLACE_PRE' if self.place_enabled else
+                               ('RETURN' if self.return_joint_positions is not None else 'DONE')),
+                      'place_pregrasp': 'PLACE', 'place': 'OPEN_PLACE',
+                      'return': 'DONE'}[key]
         if self.phase == 'DONE':
             self.get_logger().info('Cup grasp sequence completed')
 
@@ -698,28 +904,68 @@ class CupGraspExecutor(Node):
             result = future.result().result
             if not result.reached_goal:
                 actual_width_mm = result.position * 1000
-                if result.stalled:
+                expected_object_contact = (
+                    action == 'close' and result.stalled and
+                    self.get_parameter('collision_shape').value == 'box' and
+                    float(self.get_parameter('object_width').value) - 0.015 <= result.position <=
+                    float(self.get_parameter('object_width').value) + 0.003)
+                if expected_object_contact:
+                    self.get_logger().info(
+                        f'Gripper stopped against the configured package width '
+                        f'at {actual_width_mm:.1f} mm; continuing grasp sequence')
+                elif result.stalled:
                     raise RuntimeError(
-                        f'gripper stopped at {actual_width_mm:.1f} mm before the '
-                        'requested opening; refusing to continue the grasp sequence')
-                raise RuntimeError(
-                    f'gripper did not reach the requested opening '
-                    f'(last feedback {actual_width_mm:.1f} mm)')
+                        f'gripper stopped at {actual_width_mm:.1f} mm outside the '
+                        'configured object-contact range')
+                else:
+                    raise RuntimeError(
+                        f'gripper did not reach the requested opening '
+                        f'(last feedback {actual_width_mm:.1f} mm)')
         except Exception as exc:
             self._stop(f'Gripper {action} failed: {exc}')
             return
         self.get_logger().info(f'Gripper {action} completed')
-        if action == 'open':
+        if action == 'open' and self.phase == 'OPEN':
             self._remove_cup_for_contact()
+        elif action == 'open' and self.phase == 'OPEN_PLACE':
+            self._detach_cup_at_placement()
         else:
             self._attach_cup_for_planning()
+
+    def _detach_cup_at_placement(self):
+        request = ApplyPlanningScene.Request()
+        request.scene.is_diff = True
+        request.scene.robot_state.is_diff = True
+        attached = AttachedCollisionObject()
+        attached.link_name = self.get_parameter('attachment_link').value
+        attached.object.id = str(self.get_parameter('collision_object_id').value)
+        attached.object.operation = CollisionObject.REMOVE
+        request.scene.robot_state.attached_collision_objects = [attached]
+        request.scene.world.collision_objects = [
+            self._cup_collision_at_pose(self.poses['place'].pose)]
+        self.in_flight = True
+        future = self.scene_client.call_async(request)
+        future.add_done_callback(self._cup_placed)
+
+    def _cup_placed(self, future):
+        self.in_flight = False
+        try:
+            if not future.result().success:
+                raise RuntimeError('MoveIt did not update the cup after placement')
+        except Exception as exc:
+            self._stop(f'放置后的 MoveIt 场景更新失败：{exc}')
+            return
+        self.get_logger().info(
+            f'{self.get_parameter("object_name").value} placed and released; '
+            'returning directly to initial joint posture')
+        self.phase = 'RETURN'
 
     def _remove_cup_for_contact(self):
         request = ApplyPlanningScene.Request()
         request.scene = PlanningScene()
         request.scene.is_diff = True
         cup = CollisionObject()
-        cup.id = 'plastic_cup'
+        cup.id = str(self.get_parameter('collision_object_id').value)
         cup.operation = CollisionObject.REMOVE
         request.scene.world.collision_objects = [cup]
         self.in_flight = True
@@ -772,7 +1018,8 @@ class CupGraspExecutor(Node):
             self._stop(f'Could not attach cup in planning scene: {exc}')
             return
         self.get_logger().info(
-            'Cup collision attached to the configured end-effector link')
+            f'{self.get_parameter("object_name").value} collision attached to the '
+            'configured end-effector link')
         self.phase = 'LIFT'
 
     @staticmethod

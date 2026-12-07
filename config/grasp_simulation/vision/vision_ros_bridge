@@ -10,6 +10,7 @@ import numpy as np
 import rclpy
 import zmq
 from cv_bridge import CvBridge
+from geometry_msgs.msg import PoseStamped
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, Image
@@ -44,12 +45,22 @@ class VisionRosBridge(Node):
         self.frame_count = 0
         self.scan_sequence = 0
         self.pending_scan_id = None
+        self.pending_scan_target = None
         self.mask_pub = self.create_publisher(Image, '/perception/cup_mask', 1)
+        self.chips_mask_pub = self.create_publisher(Image, '/perception/chips_mask', 1)
+        self.chips_observed_pose_pub = self.create_publisher(
+            PoseStamped, '/perception/chips_observed_pose', 1)
         self.depth_pub = self.create_publisher(Image, '/perception/depth_image', 1)
         self.scan_status_pub = self.create_publisher(
             String, '/perception/cup_detection_status', 10)
-        self.scan_service = self.create_service(
-            Trigger, '~/detect_cup', self._request_cup_scan)
+        self.chips_scan_status_pub = self.create_publisher(
+            String, '/perception/chips_detection_status', 10)
+        self.create_service(Trigger, '~/detect_cup',
+                            lambda request, response: self._request_scan(
+                                request, response, 'cup'))
+        self.create_service(Trigger, '~/detect_chips',
+                            lambda request, response: self._request_scan(
+                                request, response, 'chips'))
 
         image_sub = message_filters.Subscriber(
             self, Image, self.get_parameter('image_topic').value,
@@ -64,29 +75,38 @@ class VisionRosBridge(Node):
             [image_sub, depth_sub, info_sub], queue_size=2, slop=0.1)
         self.sync.registerCallback(self._on_frame)
 
-    def _publish_scan_status(self, request_id, state, message):
-        self.scan_status_pub.publish(String(data=json.dumps({
+    def _publish_scan_status(self, target, request_id, state, message):
+        publisher = self.scan_status_pub if target == 'cup' else self.chips_scan_status_pub
+        publisher.publish(String(data=json.dumps({
             'request_id': request_id, 'state': state, 'message': message,
         }, ensure_ascii=False)))
 
-    def _request_cup_scan(self, _request, response):
+    def _request_scan(self, _request, response, target):
         if self.pending_scan_id is not None:
-            response.message = '杯子检测正在等待相机帧'
+            response.message = '已有目标检测正在等待相机帧'
             return response
         self.scan_sequence += 1
         self.pending_scan_id = self.scan_sequence
-        self._publish_scan_status(self.scan_sequence, 'queued', '等待下一帧固定相机画面')
+        self.pending_scan_target = target
+        target_label = '杯子' if target == 'cup' else '薯片'
+        self._publish_scan_status(
+            target, self.scan_sequence, 'queued', f'等待下一帧固定相机画面识别{target_label}')
         response.success = True
         response.message = str(self.scan_sequence)
         return response
 
     def _on_frame(self, image_msg, depth_msg, camera_info):
         scan_id = self.pending_scan_id
-        if not self.get_parameter('continuous_cup_detection').value and scan_id is None:
+        scan_target = self.pending_scan_target
+        if scan_id is None and self.get_parameter('continuous_cup_detection').value:
+            scan_target = 'cup'
+        if scan_target is None:
             return
         if scan_id is not None:
             self.pending_scan_id = None
-            self._publish_scan_status(scan_id, 'processing', '正在检测杯子')
+            self.pending_scan_target = None
+            target_label = '杯子' if scan_target == 'cup' else '薯片'
+            self._publish_scan_status(scan_target, scan_id, 'processing', f'正在检测{target_label}')
         try:
             self.frame_count += 1
             bgr = self.bridge.imgmsg_to_cv2(image_msg, desired_encoding='bgr8')
@@ -102,7 +122,7 @@ class VisionRosBridge(Node):
 
             request = {
                 'camera': 'fixed',
-                'targets': ['cup'],
+                'targets': [scan_target],
                 'return_masks': True,
                 'response_format': 'ros',
                 'intrinsics': [
@@ -133,12 +153,14 @@ class VisionRosBridge(Node):
                 raise RuntimeError(response.get('error', 'Vision server failed'))
             detection = next((
                 item for item in response.get('detections', [])
-                if len(item) >= 5 and item[0].lower() == 'cup'
+                if len(item) >= 5 and item[0].lower() == scan_target
                 and item[1] is not None
             ), None)
             if detection is None:
                 if scan_id is not None:
-                    self._publish_scan_status(scan_id, 'not_found', '当前画面没有检测到杯子')
+                    target_label = '杯子' if scan_target == 'cup' else '薯片'
+                    self._publish_scan_status(
+                        scan_target, scan_id, 'not_found', f'当前画面没有检测到{target_label}')
                 return
 
             mask_bytes = base64.b64decode(detection[4])
@@ -156,15 +178,29 @@ class VisionRosBridge(Node):
             if depth_array.shape != bgr.shape[:2]:
                 raise RuntimeError('Depth image has an unexpected size')
 
-            self.mask_pub.publish(self.bridge.cv2_to_imgmsg(
-                mask, encoding='mono8', header=image_msg.header))
-            self.depth_pub.publish(self.bridge.cv2_to_imgmsg(
-                depth_array, encoding='16UC1', header=image_msg.header))
+            mask_message = self.bridge.cv2_to_imgmsg(
+                mask, encoding='mono8', header=image_msg.header)
+            if scan_target == 'cup':
+                self.mask_pub.publish(mask_message)
+                self.depth_pub.publish(self.bridge.cv2_to_imgmsg(
+                    depth_array, encoding='16UC1', header=image_msg.header))
+            else:
+                self.chips_mask_pub.publish(mask_message)
+                pose = PoseStamped()
+                pose.header.stamp = image_msg.header.stamp
+                pose.header.frame_id = 'fr3_link0'
+                pose.pose.position.x = float(detection[1]) / 1000.0
+                pose.pose.position.y = float(detection[2]) / 1000.0
+                pose.pose.position.z = float(detection[3]) / 1000.0
+                pose.pose.orientation.w = 1.0
+                self.chips_observed_pose_pub.publish(pose)
             if scan_id is not None:
-                self._publish_scan_status(scan_id, 'detected', '杯子已检测，正在计算抓取位姿')
+                target_label = '杯子' if scan_target == 'cup' else '薯片'
+                self._publish_scan_status(
+                    scan_target, scan_id, 'detected', f'{target_label}已检测，正在计算抓取位姿')
         except Exception as error:
             if scan_id is not None:
-                self._publish_scan_status(scan_id, 'error', str(error))
+                self._publish_scan_status(scan_target, scan_id, 'error', str(error))
             now = time.monotonic()
             if now - self.last_error_at > 5.0:
                 self.last_error_at = now

@@ -7,7 +7,7 @@ const pages = {
   detect: ['抓取点检测', '抓取任务', '抓取点检测'],
   crucible: ['坩埚抓取', '抓取任务', '坩埚抓取'],
   deformable: ['形变物体抓取', '抓取任务', '形变物体抓取'],
-  cup: ['抓取杯子', '抓取任务', '抓取杯子'],
+  cup: ['形变物体抓取', '抓取任务', '形变物体抓取'],
 };
 
 const $ = id => document.getElementById(id);
@@ -25,6 +25,7 @@ const operations = {
   both: {label: '抓取并放置', points: ['a', 'b']},
 };
 const pointLabels = {a: '抓取点 A', b: '放置中心 B'};
+const cupPlacementDefaults = {x: 514, y: -111, z: 100};
 const tasks = Object.fromEntries(
   ['live', 'motion', 'detect', 'crucible', 'deformable', 'cup'].map(name => [
     name, { mode: 'a', camera: 'fixed', a: null, b: null, drafts: {}, frame: null, detection: null, pickSequence: 0,
@@ -62,9 +63,9 @@ let targetMotionRevision = 0;
 let targetMotionPending = false;
 let cupGraspPending = false;
 let cupScanPending = false;
-let cupFormDefaultsInitialized = false;
 const cupPhases = {
   WAIT_POSES: '待触发', SCENE: '准备 MoveIt 场景', PREGRASP: '移动到预抓取位姿',
+  GENERATE_GRASPS: '生成并筛选抓取位姿',
   OPEN: '张开夹爪', GRASP: '接近杯子', CLOSE: '闭合夹爪',
   LIFT: '抬升杯子', RETURN: '携杯返回任务开始时的末端位置',
   DONE: '抓杯完成', FAILED: '抓杯失败',
@@ -182,7 +183,8 @@ function updatePointSource(mode) {
   const point = tasks[page][mode];
   const source = point && !point.xyz ? '所选深度源无有效坐标' : point && (point.targetNumber ? `识别 #${point.targetNumber}` :
     point.source === 'vggt' ? 'VGGT 框内中值' : point.source === 'rs' ? 'RealSense 框内中值' :
-      point.image_frame ? '画面点选' : point.source === 'cup-fit' ? '杯体几何拟合' : '手动输入');
+      point.image_frame ? '画面点选' : point.source === 'cup-fit' ? '杯体几何拟合' :
+        point.source === 'chips-mask' ? '薯片分割定位' : '手动输入');
   $('point-' + mode + '-source').textContent = source || '等待输入或点选';
 }
 
@@ -395,6 +397,21 @@ function renderStatus() {
     return item;
   }));
   coordinates($('tcp'), status.tcp, '等待 FR3 状态');
+  const tcpOrientation = $('tcp-orientation');
+  if (tcpOrientation) {
+    const quaternion = status.tcp_target && status.tcp_target.orientation_xyzw;
+    if (!quaternion || quaternion.length !== 4) {
+      tcpOrientation.textContent = '等待 FR3 状态';
+    } else {
+      const [x, y, z, w] = quaternion;
+      const roll = Math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y));
+      const pitch = Math.asin(Math.max(-1, Math.min(1, 2 * (w * y - z * x))));
+      const yaw = Math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z));
+      tcpOrientation.textContent = `XYZW [${quaternion.map(value => value.toFixed(4)).join(', ')}]\n` +
+        `RPY [${[roll, pitch, yaw].map(value => (value * 180 / Math.PI).toFixed(1)).join(', ')}]° · ${baseFrame}`;
+      tcpOrientation.style.whiteSpace = 'pre-line';
+    }
+  }
   const estop = $('global-estop');
   const estopReset = $('global-estop-reset');
   if (estop && estopReset) {
@@ -432,83 +449,77 @@ function renderStatus() {
 function renderCupGrasp() {
   const start = $('cup-grasp-start');
   if (!start) return;
-  initializeCupPoseInputs();
-  if (status.cup_defaults && $('cup-geometry-summary')) {
-    $('cup-geometry-summary').textContent =
-      `杯高 ${status.cup_defaults.height_mm.toFixed(2)} mm · 杯口直径 ${status.cup_defaults.diameter_mm.toFixed(1)} mm`;
+  const target = $('cup-target') ? $('cup-target').value : 'cup';
+  const targetLabel = target === 'chips' ? '薯片' : '杯子';
+  const task = target === 'chips' ? status.chips_task : status.cup_task;
+  const scan = target === 'chips' ? status.chips_scan : status.cup_scan;
+  const detectionTitle = $('cup-detection-title');
+  if (detectionTitle) detectionTitle.textContent = `${targetLabel}检测位姿`;
+  start.textContent = target === 'chips' ? '抓取薯片' : '抓取杯子';
+  $('cup-pose-generation-hint').textContent = target === 'chips' ?
+    '薯片使用独立的长方体碰撞模型、中心高度和抓取位姿规则。' :
+    '预抓取、抬升距离和杯子开口由抓取位姿层计算。杯子默认开口 67 mm。';
+  if ($('cup-geometry-summary')) {
+    if (target === 'chips' && status.chips_defaults) {
+      const profile = status.chips_defaults;
+      $('cup-geometry-summary').textContent =
+        `包装 ${profile.length_mm} × ${profile.width_mm} × ${profile.thickness_mm} mm · ` +
+        `中心 Z ${profile.center_z_mm} mm · 开口 ${profile.gripper_width_mm} mm`;
+    } else if (status.cup_defaults) {
+      $('cup-geometry-summary').textContent =
+        `杯高 ${status.cup_defaults.height_mm.toFixed(2)} mm · 杯口直径 ${status.cup_defaults.diameter_mm.toFixed(1)} mm`;
+    }
   }
-  const task = status.cup_task;
-  const scan = status.cup_scan;
+  const taskMode = $('cup-task-mode') && $('cup-task-mode').value;
+  const placementFields = $('cup-placement-fields');
+  if (placementFields) placementFields.hidden = taskMode !== 'place';
   const scanButton = $('cup-scan');
   if (scanButton) {
-    const needsReset = task && ['DONE', 'FAILED'].includes(task.phase);
-    scanButton.disabled = status.emergency_stop_latched || cupScanPending || !status.camera || status.task_active || needsReset ||
+    scanButton.textContent = `刷新并识别${targetLabel}`;
+    const detectorReady = target !== 'chips' || status.chips_scan_ready;
+    scanButton.disabled = !detectorReady || status.emergency_stop_latched || cupScanPending || !status.camera || status.task_active ||
       status.pickplace_active || Boolean(scan && ['queued', 'processing'].includes(scan.state));
   }
   const resetButton = $('cup-reset');
   if (resetButton) {
-    resetButton.disabled = !status.cup_reset_ready || status.task_active ||
+    resetButton.textContent = target === 'chips' ? '复位薯片抓取任务' : '复位抓杯任务';
+    const resetReady = target === 'chips' ? status.chips_reset_ready : status.cup_reset_ready;
+    resetButton.disabled = !resetReady || status.task_active ||
       !task || !['WAIT_POSES', 'DONE', 'FAILED'].includes(task.phase);
   }
   $('cup-grasp-phase').textContent = task ? (task.ready ? '等待确认抓取' :
-    cupPhases[task.phase]) : '等待抓杯执行器上线';
+    cupPhases[task.phase]) : `等待${targetLabel}抓取执行器上线`;
   const scanMessages = {
     queued: '已请求检测，等待固定相机下一帧。',
-    processing: '正在识别杯子并计算位姿…',
-    detected: task && task.ready ? '杯子位姿已就绪，可以开始抓取。' :
-      task && task.reason ? task.reason : '已检测到杯子，正在等待抓取位姿。',
-    not_found: '当前画面没有检测到杯子，请调整物体或相机后重试。',
+    processing: `正在识别${targetLabel}并计算位姿…`,
+    detected: task && task.ready ? `${targetLabel}位姿已就绪，可以开始抓取。` :
+      task && task.reason ? task.reason : `已检测到${targetLabel}，正在等待抓取位姿。`,
+    not_found: `当前画面没有检测到${targetLabel}，请调整物体或相机后重试。`,
     error: scan && scan.message,
   };
   const detail = scan && scanMessages[scan.state] || (task && (task.reason ||
-    (task.ready ? '位姿已就绪' : task.phase === 'DONE' ? '抓杯流程已结束。' : '')));
+    (task.ready ? '位姿已就绪' : task.phase === 'DONE' ? '抓取流程已结束。' : '')));
   $('cup-grasp-detail').textContent = [
     detail || '',
-    '夹爪目标开口是夹持请求值，实际开口由物体接触后的夹爪反馈决定。',
+    target === 'cup' ? '杯子抓取使用预设 67 mm 开口。' : '薯片抓取使用独立的 63 mm 开口和位姿规则。',
   ].filter(Boolean).join(' ');
-  coordinates($('cup-grasp-point'), task && task.point, '等待杯子位姿');
+  coordinates($('cup-grasp-point'), task && task.point ? task.point : null,
+              `等待${targetLabel}位姿`);
   start.disabled = status.emergency_stop_latched || cupGraspPending || !cupPoseInputValues() || !task || !task.ready || !status.arm ||
     status.task_active || status.pickplace_active;
 }
 
 function cupPoseInputValues() {
-  if (!$('cup-grasp-x')) return null;
-  const position = ['x', 'y', 'z'].map(axis => $('cup-grasp-' + axis).valueAsNumber);
-  const orientation = ['x', 'y', 'z', 'w'].map(axis => $('cup-quaternion-' + axis).valueAsNumber);
-  const pregrasp = $('cup-pregrasp-height').valueAsNumber;
-  const lift = $('cup-lift-height').valueAsNumber;
-  const gripperWidth = $('cup-gripper-width').valueAsNumber;
-  const values = [...position, ...orientation, pregrasp, lift, gripperWidth];
-  if (!values.every(Number.isFinite)) return null;
-  return {
-    position_mm: position,
-    orientation_xyzw: orientation,
-    pregrasp_height_mm: pregrasp,
-    lift_height_mm: lift,
-    gripper_width_mm: gripperWidth,
-  };
-}
-
-function initializeCupPoseInputs() {
-  if (cupFormDefaultsInitialized || !$('cup-grasp-x') || !status.cup_defaults) return;
-  const point = tasks.cup.a && tasks.cup.a.xyz ? tasks.cup.a.xyz : null;
-  ['x', 'y', 'z'].forEach((axis, index) => {
-    $(`cup-grasp-${axis}`).value = point ? (point[index] * 1000).toFixed(1) : '';
-  });
-  ['x', 'y', 'z', 'w'].forEach((axis, index) => {
-    $(`cup-quaternion-${axis}`).value = status.cup_defaults.orientation_xyzw[index];
-  });
-  $('cup-pregrasp-height').value = status.cup_defaults.pregrasp_height_mm;
-  $('cup-lift-height').value = status.cup_defaults.lift_height_mm;
-  $('cup-gripper-width').value = status.cup_defaults.gripper_width_mm;
-  cupFormDefaultsInitialized = true;
-}
-
-function populateCupGraspPosition(point) {
-  if (!point || !point.xyz) return;
-  ['x', 'y', 'z'].forEach((axis, index) => {
-    if ($(`cup-grasp-${axis}`)) $(`cup-grasp-${axis}`).value = (point.xyz[index] * 1000).toFixed(1);
-  });
+  const target = $('cup-target') ? $('cup-target').value : 'cup';
+  const task = target === 'chips' ? status.chips_task : status.cup_task;
+  if (!$('cup-task-mode') || !task || !task.point) return null;
+  const result = {};
+  if ($('cup-task-mode') && $('cup-task-mode').value === 'place') {
+    const placement = ['x', 'y', 'z'].map(axis => $('cup-place-' + axis).valueAsNumber);
+    if (!placement.every(Number.isFinite)) return null;
+    result.placement_mm = placement;
+  }
+  return result;
 }
 
 async function startCupGrasp(event) {
@@ -516,14 +527,21 @@ async function startCupGrasp(event) {
   if ($('cup-grasp-start').disabled) return;
   const pose = cupPoseInputValues();
   if (!pose) return;
-  if (!window.confirm('确认固定相机画面中的杯子与当前定位一致，且机械臂工作区已清空？确认后立即执行抓杯。')) return;
+  const target = $('cup-target').value;
+  const targetLabel = target === 'chips' ? '薯片' : '杯子';
+  if (!window.confirm(`确认固定相机画面中的${targetLabel}与当前定位一致，且机械臂工作区已清空？确认后立即执行抓取。`)) return;
   const version = viewVersion;
   cupGraspPending = true;
   renderCupGrasp();
   try {
     const result = await request('/api/cup-grasp/start', {
-      target: $('cup-target').value,
-      return_to_start: $('cup-return-to-start').checked,
+      target,
+      task_mode: $('cup-task-mode').value,
+      ...(tasks.cup.detection ? {
+        box: tasks.cup.detection.box,
+        image_frame: tasks.cup.detection.id,
+        mask_png_base64: tasks.cup.detection.mask,
+      } : {}),
       ...pose,
     });
     if (version === viewVersion) message(result.message);
@@ -540,12 +558,18 @@ async function resetCupGrasp() {
   if (!button || button.disabled) return;
   button.disabled = true;
   try {
-    const result = await request('/api/cup-grasp/reset', {});
+    const target = $('cup-target').value;
+    const result = await request('/api/cup-grasp/reset', {target});
     tasks.cup.a = null;
     tasks.cup.detection = null;
-    message(result.message);
-    cupFormDefaultsInitialized = false;
-    for (const axis of ['x', 'y', 'z']) $(`cup-grasp-${axis}`).value = '';
+    for (const axis of ['x', 'y', 'z']) {
+      $(`cup-place-${axis}`).value = cupPlacementDefaults[axis];
+    }
+    if (result.request_id != null) {
+      await readDetection(result.request_id);
+    } else {
+      message(result.scan_error || '任务已复位，但未能自动识别目标', true);
+    }
   } catch (error) {
     message(error.message, true);
   } finally {
@@ -853,7 +877,9 @@ async function manageVisionService(action) {
 
 function mount() {
   const hash = location.hash.slice(1);
-  const next = Object.prototype.hasOwnProperty.call(pages, hash) ? hash : 'live';
+  const next = hash === 'deformable' ? 'cup' :
+    (Object.prototype.hasOwnProperty.call(pages, hash) ? hash : 'live');
+  if (hash !== next) history.replaceState(null, '', '#' + next);
   if (page === next) return;
   page = next;
   viewVersion++;
@@ -890,59 +916,57 @@ function mount() {
     $('overlay').setAttribute('aria-label', '杯子检测标注');
     $('inspector').innerHTML = `
       <form id="cup-grasp-form">
-        <label class="field">抓取目标<input id="cup-target" value="cup" readonly></label>
+        <label class="field">抓取目标<select id="cup-target">
+          <option value="cup">cup（杯子，默认）</option>
+          <option value="chips">chips（薯片）</option>
+        </select></label>
         <p class="metadata" id="cup-geometry-summary"></p>
         <section class="side-section">
-          <h2>杯子检测位姿</h2>
+          <h2 id="cup-detection-title">杯子检测位姿</h2>
           <div id="cup-grasp-point"></div>
           <div class="button-row">
-            <button type="button" id="cup-scan" class="primary">识别杯子</button>
-            <button type="button" id="cup-live">返回实时画面</button>
+            <button type="button" id="cup-scan" class="primary">刷新并识别</button>
           </div>
         </section>
         <section class="side-section">
-          <h2>抓取目标位姿输入 · fr3_link0 · mm</h2>
-          <div class="coordinate-fields" id="cup-position-inputs">
-            ${['x', 'y', 'z'].map(axis => `<label class="field">${axis.toUpperCase()}
-              <input type="number" step="any" id="cup-grasp-${axis}" required></label>`).join('')}
+          <h2>抓取位姿生成</h2>
+          <p class="metadata text-hint" id="cup-pose-generation-hint"></p>
+        </section>
+        <section class="side-section">
+          <label class="field">任务模式<select id="cup-task-mode">
+            <option value="grasp">仅抓取并抬升</option>
+            <option value="return">抓取并恢复初始关节姿态</option>
+            <option value="place">抓取、放置并恢复初始关节姿态</option>
+          </select></label>
+          <div id="cup-placement-fields" class="coordinate-fields" hidden>
+            ${['x', 'y', 'z'].map(axis => `<label class="field">放置 ${axis.toUpperCase()}（mm）
+              <input type="number" step="any" id="cup-place-${axis}"
+                value="${cupPlacementDefaults[axis]}"></label>`).join('')}
           </div>
-          <label class="field text-hint">夹爪方向四元数 XYZW
-            <div class="quaternion-fields">
-              ${['x', 'y', 'z', 'w'].map(axis => `<input type="number" step="any"
-                id="cup-quaternion-${axis}" aria-label="四元数 ${axis.toUpperCase()}" required>`).join('')}
-            </div>
-          </label>
-          <div class="coordinate-fields text-hint">
-            <label class="field">预抓取离杯口（mm）<input type="number" id="cup-pregrasp-height" min="1" max="1000" step="any" required></label>
-            <label class="field">抓取后抬升（mm）<input type="number" id="cup-lift-height" min="1" max="1000" step="any" required></label>
-            <label class="field">夹爪目标开口（mm）<input type="number" id="cup-gripper-width" min="1" max="85" step="any" required></label>
-          </div>
+          <p class="metadata text-hint">坐标表示目标物体中心在 fr3_link0 中的位置，Z 为中心高度。</p>
         </section>
         <section class="side-section" aria-live="polite">
           <h2 id="cup-grasp-phase">等待抓杯执行器上线</h2>
           <p class="metadata" id="cup-grasp-detail"></p>
         </section>
-        <label class="field check-field"><input type="checkbox" id="cup-return-to-start">
-          抓取并携杯返回任务开始时的末端位置</label>
         <div class="button-row">
           <button type="submit" id="cup-grasp-start" class="primary" disabled>抓取杯子</button>
           <button type="button" id="cup-reset" disabled>复位抓杯任务</button>
         </div>
       </form>`;
     $('cup-grasp-form').onsubmit = startCupGrasp;
-    cupFormDefaultsInitialized = false;
     for (const input of $('cup-grasp-form').querySelectorAll('input[type="number"]')) {
       input.addEventListener('input', renderCupGrasp);
     }
+    $('cup-task-mode').addEventListener('change', renderCupGrasp);
+    $('cup-target').addEventListener('change', () => {
+      tasks.cup.pickSequence++;
+      tasks.cup.frame = tasks.cup.detection = tasks.cup.a = null;
+      renderCupGrasp();
+      refreshFrame();
+    });
     $('cup-scan').onclick = readDetection;
     $('cup-reset').onclick = resetCupGrasp;
-    $('cup-live').onclick = () => {
-      const task = tasks.cup;
-      task.pickSequence++;
-      task.frame = task.detection = task.a = null;
-      refreshFrame();
-      message('');
-    };
     clearInterval(visionStatusTimer);
     visionStatusTimer = null;
     renderStatus();
@@ -1551,39 +1575,54 @@ async function requestPoint(frame, mode, box) {
   }
 }
 
-async function readDetection() {
+async function readDetection(existingRequestId = null) {
+  const target = $('cup-target') ? $('cup-target').value : 'cup';
+  const targetLabel = target === 'chips' ? '薯片' : '杯子';
   const version = viewVersion;
   const task = tasks[page];
   const sequence = ++task.pickSequence;
   let scanRequestId = null;
   cupScanPending = true;
+  task.frame = task.detection = task.a = null;
+  refreshFrame();
   if ($('cup-scan')) renderCupGrasp();
   if ($('read-detection')) $('read-detection').disabled = true;
   try {
-    const requestResult = await request('/api/cup-grasp/scan', {});
+    let requestResult;
+    if (existingRequestId != null) {
+      requestResult = {request_id: existingRequestId};
+    } else if ((target === 'chips' ? status.chips_task : status.cup_task) &&
+               ['DONE', 'FAILED'].includes((target === 'chips' ? status.chips_task : status.cup_task).phase)) {
+      requestResult = await request('/api/cup-grasp/reset', {target});
+    } else {
+      requestResult = await request('/api/cup-grasp/scan', {target});
+    }
+    if (requestResult.request_id == null) {
+      throw new Error(requestResult.scan_error || '任务已复位，但未能自动识别目标');
+    }
     scanRequestId = requestResult.request_id;
     let scanResult = null;
     for (let attempt = 0; attempt < 240; attempt++) {
       if (version !== viewVersion || sequence !== task.pickSequence) return;
-      scanResult = await request('/api/cup-grasp/scan-status');
+      scanResult = await request(`/api/cup-grasp/scan-status?target=${target}`);
       if (scanResult.request_id === scanRequestId &&
           ['detected', 'not_found', 'error'].includes(scanResult.state)) break;
-      if (attempt === 0) message('已请求识别杯子，等待下一帧相机图像…');
+      if (attempt === 0) message(`已请求识别${targetLabel}，等待下一帧相机图像…`);
       await new Promise(resolve => setTimeout(resolve, 250));
     }
     if (!scanResult || scanResult.request_id !== scanRequestId ||
         !['detected', 'not_found', 'error'].includes(scanResult.state)) {
-      throw new Error('杯子检测等待超时，请检查检测服务和相机');
+      throw new Error(`${targetLabel}检测等待超时，请检查检测服务和相机`);
     }
     if (scanResult.state !== 'detected') {
       throw new Error(scanResult.message || '没有检测到杯子');
     }
-    message('杯子已检测，正在计算抓取位姿…');
+    message(`${targetLabel}已识别，正在准备抓取位姿…`);
     let data;
     for (let attempt = 0; attempt < 40; attempt++) {
       if (version !== viewVersion || sequence !== task.pickSequence) return;
       try {
-        data = await request('/api/detection');
+        data = await request(`/api/detection?target=${target}`);
         break;
       } catch (error) {
         if (attempt === 39) throw error;
@@ -1593,13 +1632,13 @@ async function readDetection() {
     if (version !== viewVersion || sequence !== task.pickSequence) return;
     task.frame = data;
     task.detection = data;
-    task.a = {...data.point, source: 'cup-fit', coordinates: {cupFit: true, xyz: data.point.xyz}};
-    if (page === 'cup') populateCupGraspPosition(data.point);
+    task.a = {...data.point, source: target === 'cup' ? 'cup-fit' : 'chips-mask',
+      coordinates: {[target === 'cup' ? 'cupFit' : 'detected']: true, xyz: data.point.xyz}};
     renderPoints();
     refreshFrame();
     overlay();
     renderCupGrasp();
-    message('杯子已识别，确认坐标后点击“抓取杯子”继续');
+    message(`${targetLabel}已识别，检查画面与目标后点击“抓取${targetLabel}”`);
   } catch (error) {
     if (version === viewVersion && sequence === task.pickSequence) message(error.message, true);
   } finally {
@@ -2035,6 +2074,7 @@ async function poll() {
 }
 
 for (const [id, [, , label]] of Object.entries(pages)) {
+  if (id === 'deformable') continue;
   const link = document.createElement('a');
   link.href = '#' + id;
   link.textContent = label;

@@ -73,8 +73,15 @@ def generate_launch_description():
             'start_state_max_bounds_error': 0.1,
         }
     }
-    planning_pipeline['move_group'].update(
-        _load_yaml(moveit_config_dir, 'ompl_planning.yaml'))
+    ompl_planning = _load_yaml(moveit_config_dir, 'ompl_planning.yaml')
+    # Some FR3 MoveIt profiles retain the original panda group names in
+    # ompl_planning.yaml. Add the same planner list for the actual FR3 group
+    # so both RRTConnect and RRTstar requests are effective.
+    for group_name in ('fr3_arm', 'fr3_arm_hand'):
+        if group_name not in ompl_planning and 'panda_arm' in ompl_planning:
+            ompl_planning[group_name] = {
+                'planner_configs': list(ompl_planning['panda_arm'].get('planner_configs', []))}
+    planning_pipeline['move_group'].update(ompl_planning)
     moveit_controllers = {
         'moveit_simple_controller_manager': _load_yaml(
             moveit_config_dir, 'fr3_controllers.yaml'),
