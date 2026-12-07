@@ -56,7 +56,9 @@ let pickplacePending = false;
 let pickplaceExecuting = false;
 let lastGripperWidth = null;
 let gripperPending = false;
-let targetMotionPreview = null;
+const targetMotionModes = ['target-motion', 'orientation-motion'];
+const targetMotionPreviews = new Map();
+let targetMotionRevision = 0;
 let targetMotionPending = false;
 let cupGraspPending = false;
 let cupScanPending = false;
@@ -204,112 +206,139 @@ function updatePointActions() {
   }
 }
 
-function targetMotionInputs() {
-  if (!$('target-motion-x')) return null;
-  const position = ['x', 'y', 'z'].map(axis => $('target-motion-' + axis).valueAsNumber);
-  const orientation = ['x', 'y', 'z', 'w'].map(axis => $('target-motion-q' + axis).valueAsNumber);
-  const speed = $('target-motion-speed').valueAsNumber;
-  if (![...position, ...orientation, speed].every(Number.isFinite)) return null;
-  return {position_mm: position, orientation_xyzw: orientation, speed_scale: speed};
+function targetMotionInputs(mode) {
+  const orientationOnly = mode === 'orientation-motion';
+  const orientation = ['x', 'y', 'z', 'w'].map(axis => $(mode + '-q' + axis).valueAsNumber);
+  const speed = $(mode + '-speed').valueAsNumber;
+  if (!orientation.every(Number.isFinite) || Math.hypot(...orientation) < 1e-6 ||
+      !(speed >= 0.03 && speed <= 0.25)) return null;
+  const inputs = {orientation_xyzw: orientation, speed_scale: speed};
+  if (orientationOnly) return {...inputs, orientation_only: true};
+  const position = ['x', 'y', 'z'].map(axis => $(mode + '-' + axis).valueAsNumber);
+  return position.every(Number.isFinite) ? {...inputs, position_mm: position} : null;
 }
 
-function invalidateTargetMotionPreview() {
-  targetMotionPreview = null;
-  const output = $('target-motion-preview');
+function invalidateTargetMotionPreview(mode) {
+  targetMotionRevision++;
+  targetMotionPreviews.delete(mode);
+  const output = $(mode + '-preview');
   if (output) output.replaceChildren();
   updateTargetMotionActions();
 }
 
 function updateTargetMotionActions() {
-  const plan = $('target-motion-plan');
-  if (!plan) return;
-  const inputs = targetMotionInputs();
-  const blocked = status.emergency_stop_latched || status.task_active || status.pickplace_active || status.target_motion_active;
-  $('target-motion-readiness').textContent = blocked ? '机械臂当前正在执行其他任务。' :
-    !status.arm || !status.moveit ? '等待机械臂关节状态和 MoveIt。' :
-      !inputs ? '填写目标位置、方向和速度。' : '生成轨迹预览后确认执行。';
-  plan.disabled = targetMotionPending || blocked || !status.arm || !status.moveit || !inputs;
-  $('target-motion-execute').disabled = targetMotionPending || blocked || !targetMotionPreview;
-  $('target-motion-estop').disabled = !status.target_motion_active;
+  for (const mode of targetMotionModes) {
+    const plan = $(mode + '-plan');
+    if (!plan) continue;
+    const orientationOnly = mode === 'orientation-motion';
+    const inputs = targetMotionInputs(mode);
+    const reason = status.emergency_stop_latched ? '全局软件急停已锁定。' :
+      status.task_active || status.pickplace_active || status.target_motion_active ?
+        '机械臂当前正在执行任务。' :
+      !status.arm || !status.moveit ? '等待机械臂关节状态和 MoveIt。' :
+      orientationOnly && !status.orientation_planner ? '等待 MoveIt 正运动学和笛卡尔规划服务。' : '';
+    $(mode + '-readiness').textContent = reason || (inputs ? '生成轨迹预览后确认执行。' :
+      orientationOnly ? '填写有效的目标四元数和速度比例。' : '填写目标位置、方向和速度。');
+    plan.disabled = targetMotionPending || Boolean(reason) || !inputs;
+    $(mode + '-execute').disabled = plan.disabled || !targetMotionPreviews.has(mode);
+    $(mode + '-estop').disabled = !status.target_motion_active;
+    if (orientationOnly) $(mode + '-current').disabled = !status.arm || !status.orientation_planner;
+  }
 }
 
 function renderTargetMotionProgress(motion) {
-  const output = $('target-motion-progress');
-  if (!output) return;
-  if (!motion || (!motion.running && !motion.finished && !motion.error)) {
-    output.textContent = '';
-    return;
+  for (const mode of targetMotionModes) {
+    const output = $(mode + '-progress');
+    if (!output) continue;
+    const orientationOnly = mode === 'orientation-motion';
+    if (!motion || Boolean(motion.orientation_only) !== orientationOnly ||
+        (!motion.running && !motion.finished && !motion.error)) {
+      output.textContent = '';
+      continue;
+    }
+    output.textContent = motion.running ?
+      (orientationOnly ? '正在调整 TCP 方向…' : '机械臂正在移动到目标位姿…') :
+      motion.aborted ? '运动已急停' : motion.error ? `执行失败：${motion.error}` :
+        `运动结束 · ${motion.finished}`;
   }
-  output.textContent = motion.running ? '机械臂正在移动到目标位姿…' :
-    motion.error ? `执行失败：${motion.error}` :
-      motion.aborted ? '目标位姿运动已急停' : `运动结束 · ${motion.finished}`;
 }
 
-async function planTargetMotion() {
-  const inputs = targetMotionInputs();
-  if (!inputs) return;
+async function planTargetMotion(mode) {
+  if ($(mode + '-plan').disabled) return;
+  const inputs = targetMotionInputs(mode);
+  invalidateTargetMotionPreview(mode);
+  const revision = targetMotionRevision;
+  const output = $(mode + '-preview');
   targetMotionPending = true;
   updateTargetMotionActions();
-  $('target-motion-preview').textContent = '正在请求 MoveIt 规划，机械臂不会移动…';
+  output.textContent = 'MoveIt 正在计算轨迹…';
   try {
     const preview = await request('/api/target-motion/preview', inputs);
-    if (JSON.stringify(targetMotionInputs()) !== JSON.stringify(inputs)) {
-      invalidateTargetMotionPreview();
-      $('target-motion-preview').textContent = '规划期间输入值发生变化，请重新规划。';
-      return;
-    }
-    targetMotionPreview = preview;
-    $('target-motion-preview').textContent =
+    if (revision !== targetMotionRevision) return;
+    targetMotionPreviews.set(mode, preview);
+    const positionLabel = preview.orientation_only ? '旋转中心 TCP' : '目标 TCP';
+    output.textContent =
       `规划成功 · ${preview.points} 个关节轨迹点 · 预计 ${preview.seconds.toFixed(1)} 秒\n` +
-      `目标 TCP（${baseFrame}） ${preview.position_mm.map(v => v.toFixed(1)).join(' / ')} mm\n` +
+      `${positionLabel}（${baseFrame}） ${preview.position_mm.map(v => v.toFixed(1)).join(' / ')} mm\n` +
       `方向 XYZW ${preview.orientation_xyzw.map(v => v.toFixed(4)).join(' / ')}`;
-    message('末端目标轨迹已规划，机械臂尚未移动');
   } catch (error) {
-    targetMotionPreview = null;
-    $('target-motion-preview').textContent = error.message;
-    message(error.message, true);
+    if (revision === targetMotionRevision) output.textContent = error.message;
   } finally {
     targetMotionPending = false;
     updateTargetMotionActions();
   }
 }
 
-async function executeTargetMotion() {
-  if (!targetMotionPreview) return;
-  const target = targetMotionPreview.position_mm.map(v => v.toFixed(1)).join(', ');
-  if (!window.confirm(`将机械臂末端移动到 ${target} mm（${baseFrame}）。确认工作区路径安全？`)) return;
+async function executeTargetMotion(mode) {
+  if ($(mode + '-execute').disabled) return;
+  const preview = targetMotionPreviews.get(mode);
+  const target = preview.position_mm.map(v => v.toFixed(1)).join(', ');
+  const action = preview.orientation_only ?
+    `绕 TCP ${target} mm 旋转到 XYZW ${preview.orientation_xyzw.map(v => v.toFixed(4)).join(', ')}` :
+    `将机械臂末端移动到 ${target} mm`;
+  if (!window.confirm(`${action}（${baseFrame}）。确认工作区路径安全？`)) return;
   if (window.prompt('再次确认，输入 GO 执行已预览轨迹') !== 'GO') return;
+  const version = viewVersion;
+  const output = $(mode + '-preview');
   targetMotionPending = true;
+  targetMotionPreviews.delete(mode);
   updateTargetMotionActions();
   try {
-    await request('/api/target-motion/execute', {
-      token: targetMotionPreview.token, confirmed: true, go: 'GO',
-    });
-    targetMotionPreview = null;
-    $('target-motion-preview').textContent = '轨迹已发送，执行状态见下方。';
-    message('末端移动已启动');
+    await request('/api/target-motion/execute', {token: preview.token, confirmed: true, go: 'GO'});
+    if (version === viewVersion) output.textContent = '轨迹已发送，执行状态见下方。';
   } catch (error) {
-    message(error.message, true);
+    if (version === viewVersion) output.textContent = error.message;
   } finally {
     targetMotionPending = false;
     updateTargetMotionActions();
   }
 }
 
-function fillCurrentTargetPose() {
-  const current = status.tcp_target;
+async function fillCurrentTargetPose(mode) {
+  const revision = targetMotionRevision;
+  let current = status.tcp_target;
+  if (mode === 'orientation-motion') {
+    try {
+      current = await request('/api/target-motion/current-tcp');
+    } catch (error) {
+      if (revision === targetMotionRevision) message(error.message, true);
+      return;
+    }
+    if (revision !== targetMotionRevision) return;
+  }
   if (!current) {
     message('尚未收到有效的末端位姿或 TCP 标定', true);
     return;
   }
-  current.xyz.forEach((value, index) => {
-    $('target-motion-' + ['x', 'y', 'z'][index]).value = (value * 1000).toFixed(1);
-  });
+  if (mode === 'target-motion') {
+    current.xyz.forEach((value, index) => {
+      $(mode + '-' + ['x', 'y', 'z'][index]).value = (value * 1000).toFixed(1);
+    });
+  }
   current.orientation_xyzw.forEach((value, index) => {
-    $('target-motion-q' + ['x', 'y', 'z', 'w'][index]).value = value.toFixed(6);
+    $(mode + '-q' + ['x', 'y', 'z', 'w'][index]).value = value.toFixed(6);
   });
-  invalidateTargetMotionPreview();
-  message('已填入当前 TCP 位姿');
+  invalidateTargetMotionPreview(mode);
 }
 
 async function stopTargetMotion() {
@@ -744,10 +773,9 @@ async function emergencyStopAll() {
 
 function pickplaceAbortUi() {
   pickplacePreview = null;
-  targetMotionPreview = null;
+  for (const mode of targetMotionModes) invalidateTargetMotionPreview(mode);
   pickplaceExecuting = false;
   pickplacePending = false;
-  targetMotionPending = false;
   gripperPending = false;
 }
 
@@ -829,6 +857,8 @@ function mount() {
   if (page === next) return;
   page = next;
   viewVersion++;
+  targetMotionRevision++;
+  targetMotionPreviews.clear();
   displayedFrame = null;
   loadingFrame = null;
   const [title, group] = pages[page];
@@ -1002,6 +1032,26 @@ function mount() {
         <div id="target-motion-preview" class="metadata" aria-live="polite"></div>
         <div id="target-motion-progress" class="metadata" aria-live="polite"></div>
       </section>
+      <section class="side-section" id="orientation-motion-section">
+        <h2>单独调整末端方向</h2>
+        <p class="metadata">输入基座坐标系下的目标四元数。规划以当前工具中心点（TCP）为旋转中心。</p>
+        <div class="quaternion-fields text-hint">
+          ${['x', 'y', 'z', 'w'].map(axis => `<label class="field">Q${axis.toUpperCase()}
+            <input type="number" step="any" id="orientation-motion-q${axis}"></label>`).join('')}
+        </div>
+        <label class="field text-hint">速度比例（0.03–0.25）
+          <input type="number" id="orientation-motion-speed" min="0.03" max="0.25" step="0.01" value="0.10">
+        </label>
+        <div class="pickplace-actions">
+          <button type="button" id="orientation-motion-current">填入当前方向</button>
+          <button type="button" id="orientation-motion-plan">规划旋转</button>
+          <button type="button" id="orientation-motion-estop" class="button-danger" disabled>急停当前运动</button>
+          <button type="button" id="orientation-motion-execute" class="primary wide" disabled>双确认执行旋转</button>
+        </div>
+        <p id="orientation-motion-readiness" class="metadata service-state"></p>
+        <div id="orientation-motion-preview" class="metadata" aria-live="polite"></div>
+        <div id="orientation-motion-progress" class="metadata" aria-live="polite"></div>
+      </section>
       <section class="side-section" id="hand-controls"><h2>夹爪控制</h2>
         <div class="gripper-control-grid">
           <label class="field">目标开口（mm）<input type="number" id="gripper-width" min="0" max="85" step="1" value="40"></label>
@@ -1133,13 +1183,15 @@ function mount() {
       clearPointPreview();
     };
     $('check-hover').onclick = previewHover;
-    for (const input of $('target-motion-section').querySelectorAll('input')) {
-      input.addEventListener('input', invalidateTargetMotionPreview);
+    for (const mode of targetMotionModes) {
+      for (const input of $(mode + '-section').querySelectorAll('input')) {
+        input.addEventListener('input', () => invalidateTargetMotionPreview(mode));
+      }
+      $(mode + '-current').onclick = () => fillCurrentTargetPose(mode);
+      $(mode + '-plan').onclick = () => planTargetMotion(mode);
+      $(mode + '-execute').onclick = () => executeTargetMotion(mode);
+      $(mode + '-estop').onclick = stopTargetMotion;
     }
-    $('target-motion-current').onclick = fillCurrentTargetPose;
-    $('target-motion-plan').onclick = planTargetMotion;
-    $('target-motion-execute').onclick = executeTargetMotion;
-    $('target-motion-estop').onclick = stopTargetMotion;
     $('open-hand').onclick = () => commandHand('open', '张开');
     $('close-hand').onclick = () => commandHand('width', '闭合到 0 mm', 0);
     $('clamp-hand').onclick = () => commandHand('clamp', '夹紧', null, $('gripper-force').valueAsNumber);

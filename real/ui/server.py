@@ -4,6 +4,7 @@
 import argparse
 import base64
 import json
+import math
 import os
 import secrets
 import signal
@@ -34,7 +35,7 @@ from moveit_msgs.msg import (
     PositionConstraint,
     RobotState,
 )
-from moveit_msgs.srv import GetMotionPlan
+from moveit_msgs.srv import GetCartesianPath, GetMotionPlan, GetPositionFK
 from rclpy.action import ActionClient
 from rclpy.duration import Duration
 from rclpy.executors import ExternalShutdownException
@@ -235,6 +236,8 @@ class Console(Node):
         self.gripper_stop = self.create_client(Trigger, '/robot/gripper_stop')
         self.arm = ActionClient(self, FollowJointTrajectory, '/robot/execute_trajectory')
         self.planner = self.create_client(GetMotionPlan, '/plan_kinematic_path')
+        self.cartesian_planner = self.create_client(GetCartesianPath, '/compute_cartesian_path')
+        self.forward_kinematics = self.create_client(GetPositionFK, '/compute_fk')
         self.add_log('FR3 工作台服务已启动')
 
     def add_log(self, message, level='INFO', source='ui'):
@@ -728,6 +731,8 @@ class Console(Node):
                 'pickplace_active': pickplace.get('running', False),
                 'pickplace': pickplace,
                 'target_motion_active': self.target_motion_state.get('running', False),
+                'orientation_planner': (self.cartesian_planner.service_is_ready()
+                                        and self.forward_kinematics.service_is_ready()),
                 'target_motion': json.loads(json.dumps(self.target_motion_state)),
                 'joints': joint_state[1] if joint_state and now - joint_state[0] < 2 else {},
                 'tcp': {'xyz': pose[1], 'frame': pose[2]} if pose and now - pose[0] < 2 else None}
@@ -1104,30 +1109,34 @@ class Console(Node):
         return {'points': len(points), 'seconds': duration.sec + duration.nanosec * 1e-9}
 
     def preview_target_motion(self, body):
+        orientation_only = body.get('orientation_only') is True
         try:
-            position = np.asarray(body['position_mm'], dtype=float)
+            position = None if orientation_only else np.asarray(body['position_mm'], dtype=float)
             quaternion = np.asarray(body['orientation_xyzw'], dtype=float)
             speed = float(body.get('speed_scale', 0.10))
         except (KeyError, TypeError, ValueError) as exc:
-            raise ValueError('请填写末端 XYZ、XYZW 四元数和速度比例') from exc
-        if position.shape != (3,) or not np.isfinite(position).all() or np.max(np.abs(position)) > 2000:
+            fields = 'XYZW 四元数和速度比例' if orientation_only else '末端 XYZ、XYZW 四元数和速度比例'
+            raise ValueError(f'请填写{fields}') from exc
+        if position is not None and (position.shape != (3,) or not np.isfinite(position).all()
+                                     or np.max(np.abs(position)) > 2000):
             raise ValueError('末端 XYZ 必须是有效毫米坐标，且每轴绝对值不超过 2000 mm')
         if quaternion.shape != (4,) or not np.isfinite(quaternion).all():
             raise ValueError('方向必须是有限的 XYZW 四元数')
         quaternion_norm = np.linalg.norm(quaternion)
-        if quaternion_norm < 1e-6:
-            raise ValueError('末端四元数不能为零')
+        if not np.isfinite(quaternion_norm) or quaternion_norm < 1e-6:
+            raise ValueError('末端四元数的模长必须有限且大于零')
         quaternion /= quaternion_norm
         if not 0.03 <= speed <= 0.25:
             raise ValueError('速度比例须在 0.03–0.25 之间')
         status = self.validate_arm_motion_readiness()
-        current_flange, current_orientation = self.current_flange_pose()
+        if not orientation_only:
+            self.current_flange_pose()
         joints = dict(status['joints'])
         start_state = RobotState()
         start_state.is_diff = True
         start_state.joint_state.name = list(ARM_JOINTS)
         start_state.joint_state.position = [joints[name] for name in ARM_JOINTS]
-        tcp_quaternion = np.asarray(self.tcp_config['quaternion_xyzw'], dtype=float)
+        tcp_quaternion, _ = self.tool_transform()
         tcp_inverse = [-tcp_quaternion[0], -tcp_quaternion[1],
                        -tcp_quaternion[2], tcp_quaternion[3]]
         flange_quaternion = np.asarray(self.quaternion_product(
@@ -1136,10 +1145,15 @@ class Console(Node):
         if not np.isfinite(flange_quaternion).all() or norm < 1e-6:
             raise Unavailable('法兰到 TCP 的旋转标定无效')
         flange_quaternion /= norm
-        trajectory, _, duration = self.plan_pickplace_target(
-            position, flange_quaternion, start_state, speed)
-        latest_joints = self.status()['joints']
-        if any(name not in latest_joints or abs(latest_joints[name] - joints[name]) > 0.05
+        joint_tolerance = 0.005 if orientation_only else 0.05
+        if orientation_only:
+            position, trajectory, duration = self.plan_tcp_rotation(
+                flange_quaternion, start_state, speed)
+        else:
+            trajectory, _, duration = self.plan_pickplace_target(
+                position, flange_quaternion, start_state, speed)
+        latest_joints = self.validate_arm_motion_readiness()['joints']
+        if any(abs(latest_joints[name] - joints[name]) > joint_tolerance
                for name in ARM_JOINTS):
             raise Unavailable('规划期间机械臂关节位置发生变化，请停稳后重新规划')
         token = secrets.token_urlsafe(24)
@@ -1147,16 +1161,17 @@ class Console(Node):
             'created': time.monotonic(), 'trajectory': trajectory,
             'joints': joints, 'position_mm': position.tolist(),
             'orientation_xyzw': quaternion.tolist(), 'speed_scale': speed,
-            'seconds': duration, 'current_flange': current_flange.tolist(),
-            'current_orientation': current_orientation.tolist(),
+            'orientation_only': orientation_only, 'joint_tolerance': joint_tolerance,
+            'seconds': duration,
         }
         now = time.monotonic()
         for old_token, preview in list(self.target_motion_previews.items()):
             if now - preview['created'] > 180:
                 self.target_motion_previews.pop(old_token, None)
-        self.add_log('指定末端位姿的 MoveIt 规划预览已生成')
+        self.add_log('TCP 定点旋转的 MoveIt 规划预览已生成' if orientation_only else
+                     '指定末端位姿的 MoveIt 规划预览已生成')
         return {key: value for key, value in self.target_motion_previews[token].items()
-                if key not in ('trajectory', 'joints', 'created', 'current_flange', 'current_orientation')} | {
+                if key not in ('trajectory', 'joints', 'created', 'joint_tolerance')} | {
                     'token': token, 'points': len(trajectory.points)}
 
     def execute_target_motion(self, body):
@@ -1170,21 +1185,27 @@ class Console(Node):
         initial_pose, _ = self.current_flange_pose()
         if status.get('target_motion_active'):
             raise Unavailable('已有末端位姿任务正在执行')
-        if any(abs(status['joints'][name] - preview['joints'][name]) > 0.05
+        if any(abs(status['joints'][name] - preview['joints'][name]) > preview['joint_tolerance']
                for name in ARM_JOINTS):
             self.target_motion_previews.pop(token, None)
             raise Unavailable('预览后机械臂关节位置已变化，请重新规划')
         if not self.pickplace_lock.acquire(blocking=False):
             raise Unavailable('机械臂正在执行其他任务')
-        self.target_motion_abort.clear()
-        self.target_motion_run = {
-            'started': time.monotonic(), 'initial_pose': initial_pose.copy()}
         with self.lock:
+            if self.emergency_stop_latched:
+                self.pickplace_lock.release()
+                raise Unavailable('全局软件急停已锁定')
+            if self.target_motion_previews.pop(token, None) is None:
+                self.pickplace_lock.release()
+                raise Unavailable('位姿规划预览已失效，请重新规划')
+            self.target_motion_abort.clear()
+            self.target_motion_run = {
+                'started': time.monotonic(), 'initial_pose': initial_pose.copy()}
             self.target_motion_state = {
                 'running': True, 'error': None, 'finished': None,
                 'target_mm': preview['position_mm'],
+                'orientation_only': preview['orientation_only'],
             }
-        self.target_motion_previews.pop(token, None)
         try:
             threading.Thread(target=self._run_target_motion,
                              args=(preview['trajectory'],), daemon=True).start()
@@ -1322,6 +1343,8 @@ class Console(Node):
 
     def validate_arm_motion_readiness(self):
         status = self.status()
+        if status['emergency_stop_latched']:
+            raise Unavailable('全局软件急停已锁定')
         if status['task_active']:
             raise Unavailable('杯子抓取流程占用机械臂')
         if status.get('target_motion_active'):
@@ -1330,8 +1353,8 @@ class Console(Node):
             raise Unavailable('A→B 抓放任务正在执行')
         if not status['arm']:
             raise Unavailable('FR3 关节状态离线或已过期')
-        if any(name not in status['joints'] for name in ARM_JOINTS):
-            raise Unavailable('FR3 关节状态不完整')
+        if any(not math.isfinite(status['joints'].get(name, math.nan)) for name in ARM_JOINTS):
+            raise Unavailable('FR3 关节状态不完整或无效')
         if not status['moveit']:
             raise Unavailable('MoveIt 规划服务离线')
         if not self.arm.server_is_ready():
@@ -1345,6 +1368,104 @@ class Console(Node):
         if not status['gripper'] or not status['gripper_move']:
             raise Unavailable('夹爪动作接口离线')
         return status
+
+    def tool_transform(self):
+        if not isinstance(self.tcp_config, dict):
+            raise Unavailable('缺少 TCP 标定')
+        quaternion = np.asarray(self.tcp_config['quaternion_xyzw'], dtype=float)
+        translation = np.asarray(self.tcp_config['translation_m'], dtype=float)
+        norm = np.linalg.norm(quaternion)
+        if (quaternion.shape != (4,) or not np.isfinite(norm) or norm < 1e-6 or
+                translation.shape != (3,) or not np.isfinite(translation).all()):
+            raise Unavailable('TCP 标定无效')
+        return quaternion / norm, translation
+
+    def flange_pose_from_joints(self, start_state):
+        if not self.forward_kinematics.service_is_ready():
+            raise Unavailable('MoveIt 正运动学服务离线')
+        fk = GetPositionFK.Request()
+        fk.header.frame_id = BASE_FRAME
+        fk.fk_link_names = [self.tcp_config['flange_frame']]
+        fk.robot_state = start_state
+        result = self.wait(self.forward_kinematics.call_async(fk), 3)
+        if result.error_code.val != result.error_code.SUCCESS or len(result.pose_stamped) != 1:
+            raise Unavailable(f'MoveIt 无法计算当前法兰位姿 ({result.error_code.val})')
+        flange = result.pose_stamped[0]
+        if flange.header.frame_id.lstrip('/') != BASE_FRAME:
+            raise Unavailable('MoveIt 正运动学返回的位姿坐标系与基座不一致')
+        p, q = flange.pose.position, flange.pose.orientation
+        initial_quaternion = np.array([q.x, q.y, q.z, q.w])
+        xyz = np.array([p.x, p.y, p.z])
+        norm = np.linalg.norm(initial_quaternion)
+        if not np.isfinite(xyz).all() or not np.isfinite(norm) or norm < 1e-6:
+            raise Unavailable('MoveIt 返回的法兰位姿无效')
+        return xyz, initial_quaternion / norm
+
+    def current_rotation_tcp(self):
+        joints = self.joints
+        if (not joints or time.monotonic() - joints[0] > 2 or
+                any(not math.isfinite(joints[1].get(name, math.nan)) for name in ARM_JOINTS)):
+            raise Unavailable('等待完整的 FR3 关节状态')
+        state = RobotState(is_diff=True)
+        state.joint_state.name = list(ARM_JOINTS)
+        state.joint_state.position = [joints[1][name] for name in ARM_JOINTS]
+        tool_q, translation = self.tool_transform()
+        xyz, flange_q = self.flange_pose_from_joints(state)
+        return {'xyz': (xyz + rotation_matrix(flange_q) @ translation).tolist(),
+                'orientation_xyzw': self.quaternion_product(flange_q, tool_q),
+                'frame': BASE_FRAME}
+
+    def plan_tcp_rotation(self, target_quaternion, start_state, speed):
+        if not self.cartesian_planner.service_is_ready():
+            raise Unavailable('MoveIt 笛卡尔规划服务离线')
+        _, translation = self.tool_transform()
+        flange_xyz, initial_quaternion = self.flange_pose_from_joints(start_state)
+        tcp_xyz = flange_xyz + rotation_matrix(initial_quaternion) @ translation
+
+        dot = float(initial_quaternion @ target_quaternion)
+        if dot < 0:
+            target_quaternion = -target_quaternion
+        half_angle = math.acos(min(abs(dot), 1.0))
+        if half_angle < 1e-5:
+            raise Unavailable('目标方向与当前方向相同')
+        steps = math.ceil(2 * half_angle / math.radians(2))
+        cartesian = GetCartesianPath.Request()
+        cartesian.header.frame_id = BASE_FRAME
+        cartesian.start_state = start_state
+        cartesian.group_name = 'fr3_arm'
+        cartesian.link_name = self.tcp_config['flange_frame']
+        cartesian.max_step = 0.005
+        cartesian.jump_threshold = 5.0
+        cartesian.avoid_collisions = True
+        for index in range(1, steps + 1):
+            fraction = index / steps
+            quaternion = (math.sin((1 - fraction) * half_angle) * initial_quaternion +
+                          math.sin(fraction * half_angle) * target_quaternion) / math.sin(half_angle)
+            xyz = tcp_xyz - rotation_matrix(quaternion) @ translation
+            pose = PoseStamped().pose
+            pose.position.x, pose.position.y, pose.position.z = xyz.tolist()
+            (pose.orientation.x, pose.orientation.y,
+             pose.orientation.z, pose.orientation.w) = quaternion.tolist()
+            cartesian.waypoints.append(pose)
+
+        result = self.wait(self.cartesian_planner.call_async(cartesian), 15)
+        trajectory = result.solution.joint_trajectory
+        if result.error_code.val != result.error_code.SUCCESS:
+            raise Unavailable(f'MoveIt 无法规划定点旋转 ({result.error_code.val})')
+        if not math.isclose(result.fraction, 1.0, abs_tol=1e-9) or len(trajectory.points) < 2:
+            raise Unavailable(f'定点旋转路径只完成 {result.fraction:.1%}，请调整目标方向')
+        previous = -1
+        for point in trajectory.points:
+            nanoseconds = point.time_from_start.sec * 10**9 + point.time_from_start.nanosec
+            if nanoseconds <= previous:
+                raise Unavailable('MoveIt 定点旋转轨迹没有有效的时间参数')
+            previous = nanoseconds
+            seconds, nanos = divmod(round(nanoseconds / speed), 10**9)
+            point.time_from_start.sec = seconds
+            point.time_from_start.nanosec = nanos
+            point.velocities = [value * speed for value in point.velocities]
+            point.accelerations = [value * speed**2 for value in point.accelerations]
+        return tcp_xyz * 1000, trajectory, previous / (10**9 * speed)
 
     def plan_pickplace_target(self, tcp_xyz_mm, flange_quaternion, start_state, speed):
         translation = np.asarray(self.tcp_config['translation_m'], dtype=float)
@@ -1609,10 +1730,11 @@ class Console(Node):
                 'gripper_stop_requested': stop_ready}
 
     def emergency_stop_all(self):
-        self.emergency_stop_latched = True
-        self.pickplace_abort.set()
-        self.target_motion_abort.set()
         with self.lock:
+            self.emergency_stop_latched = True
+            self.pickplace_abort.set()
+            self.target_motion_abort.set()
+            self.target_motion_previews.clear()
             goal = self.active_arm_goal
         if goal is not None:
             goal.cancel_goal_async()
@@ -1839,7 +1961,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.write_json(200, state or {'state': 'idle'})
             if path == '/api/pickplace/status':
                 return self.write_json(200, node.pickplace_state)
-            reads = {'/api/status': node.status, '/api/detection': node.detection}
+            reads = {'/api/status': node.status, '/api/detection': node.detection,
+                     '/api/target-motion/current-tcp': node.current_rotation_tcp}
             if path in reads:
                 return self.write_json(200, reads[path]())
         if method == 'POST':

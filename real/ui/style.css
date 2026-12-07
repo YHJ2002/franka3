@@ -64,6 +64,7 @@ h2 { font-size: .95rem; font-weight: 700; margin-bottom: 12px; }
 .button-danger { background: #923c2f; border-color: #923c2f; color: white; }
 .button-danger:hover:not(:disabled) { background: #7c2f24; color: white; }
 #pickplace-preview, #pickplace-progress { white-space: pre-line; }
+#target-motion-preview, #orientation-motion-preview { white-space: pre-line; }
 #pickplace-progress { max-height: 230px; overflow: auto; }
 #pickplace-preview:empty, #pickplace-progress:empty { margin-top: 0; }
 .phase-row { display: flex; justify-content: space-between; gap: 9px; padding: 4px 0; border-bottom: 1px solid var(--line); font-size: .77rem; }

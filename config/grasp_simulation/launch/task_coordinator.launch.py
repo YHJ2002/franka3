@@ -10,6 +10,8 @@ def generate_launch_description():
         DeclareLaunchArgument('use_sim_time', default_value='false'),
         DeclareLaunchArgument('auto_start', default_value='false'),
         DeclareLaunchArgument('return_to_start', default_value='false'),
+        DeclareLaunchArgument('joint_state_topic', default_value='/franka/joint_states'),
+        DeclareLaunchArgument('return_joint_tolerance', default_value='0.02'),
         DeclareLaunchArgument('end_effector_link', default_value='fr3_hand_tcp'),
         DeclareLaunchArgument('attachment_link', default_value='fr3_hand'),
         DeclareLaunchArgument(
@@ -35,6 +37,9 @@ def generate_launch_description():
                     LaunchConfiguration('auto_start'), value_type=bool),
                 'return_to_start': ParameterValue(
                     LaunchConfiguration('return_to_start'), value_type=bool),
+                'joint_state_topic': LaunchConfiguration('joint_state_topic'),
+                'return_joint_tolerance': ParameterValue(
+                    LaunchConfiguration('return_joint_tolerance'), value_type=float),
                 'end_effector_link': LaunchConfiguration('end_effector_link'),
                 'attachment_link': LaunchConfiguration('attachment_link'),
                 'touch_links': LaunchConfiguration('touch_links'),

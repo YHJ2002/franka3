@@ -14,27 +14,34 @@ from moveit_msgs.msg import (
     AttachedCollisionObject,
     Constraints,
     CollisionObject,
+    JointConstraint,
     MotionPlanRequest,
     OrientationConstraint,
     PlanningOptions,
     PositionConstraint,
     PlanningScene,
+    PlanningSceneComponents,
     RobotState,
 )
-from moveit_msgs.srv import ApplyPlanningScene, GetCartesianPath
+from moveit_msgs.srv import ApplyPlanningScene, GetCartesianPath, GetPlanningScene
 from rclpy.action import ActionClient
 from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
 from shape_msgs.msg import SolidPrimitive
+from sensor_msgs.msg import JointState
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformListener
+
+ARM_JOINT_NAMES = tuple(f'fr3_joint{index}' for index in range(1, 8))
 
 class CupGraspExecutor(Node):
     def __init__(self):
         super().__init__('cup_grasp_executor')
         self.declare_parameter('auto_start', False)
         self.declare_parameter('return_to_start', False)
+        self.declare_parameter('joint_state_topic', '/franka/joint_states')
+        self.declare_parameter('return_joint_tolerance', 0.02)
         self.declare_parameter('planning_time', 8.0)
         self.declare_parameter('position_tolerance', 0.012)
         self.declare_parameter('grasp_width', 0.05324)
@@ -67,7 +74,9 @@ class CupGraspExecutor(Node):
         self.poses = {}
         self.pose_received_at = {}
         self.poses_locked = False
-        self.return_pose = None
+        self.return_joint_positions = None
+        self.joint_positions = None
+        self.joint_state_received_at = None
         self.scene_cleanup_future = None
         self.emergency_stopped = False
         self.move_goal_handle = None
@@ -89,6 +98,9 @@ class CupGraspExecutor(Node):
                                     lambda msg: self._pose('lift', msg), 10),
             self.create_subscription(
                 String, '/perception/cup_detection_status', self._on_scan_status, 10),
+            self.create_subscription(
+                JointState, str(self.get_parameter('joint_state_topic').value),
+                self._on_joint_state, 10),
         ]
         self.move_client = ActionClient(self, MoveGroup, '/move_action')
         self.cartesian_client = self.create_client(
@@ -101,6 +113,9 @@ class CupGraspExecutor(Node):
         self.gripper_move_client = ActionClient(
             self, GripperCommand, '/robot/gripper_move')
         self.scene_client = self.create_client(ApplyPlanningScene, '/apply_planning_scene')
+        self.scene_query_client = self.create_client(GetPlanningScene, '/get_planning_scene')
+        self.scene_cleanup_pending = False
+        self.scene_cleanup_error = None
         self.status_pub = self.create_publisher(String, '~/status', 1)
         self.create_service(Trigger, '~/start', self._start_manual)
         self.create_service(Trigger, '~/reset', self._reset)
@@ -128,6 +143,24 @@ class CupGraspExecutor(Node):
                 self.logged_poses.add(key)
                 self.get_logger().info(f'Received {key} pose')
 
+    def _on_joint_state(self, msg):
+        if len(msg.name) != len(msg.position):
+            return
+        positions_by_name = dict(zip(msg.name, msg.position))
+        if any(name not in positions_by_name for name in ARM_JOINT_NAMES):
+            return
+        positions = {name: float(positions_by_name[name]) for name in ARM_JOINT_NAMES}
+        if not all(math.isfinite(value) for value in positions.values()):
+            return
+        self.joint_positions = positions
+        self.joint_state_received_at = time.monotonic()
+
+    def _fresh_joint_positions(self):
+        if (self.joint_positions is None or self.joint_state_received_at is None or
+                time.monotonic() - self.joint_state_received_at > 1.0):
+            raise RuntimeError('没有收到新鲜的 FR3 七轴关节状态，不能记录返回姿态')
+        return dict(self.joint_positions)
+
     def _on_scan_status(self, msg):
         try:
             state = json.loads(msg.data)
@@ -147,14 +180,20 @@ class CupGraspExecutor(Node):
         self._publish_status()
 
     def _start_problem(self):
+        if self.scene_cleanup_pending:
+            return '正在清理上次抓取的 MoveIt 场景'
+        if self.scene_cleanup_error:
+            return self.scene_cleanup_error
         if self.scene_cleanup_future is not None:
             if not self.scene_cleanup_future.done():
                 return '正在清理上次抓取的 MoveIt 场景'
             try:
                 if not self.scene_cleanup_future.result().success:
-                    return 'MoveIt 未能清理上次抓取场景，请查看日志'
+                    self.scene_cleanup_error = 'MoveIt 未能清理上次抓取场景，请重试复位并查看日志'
+                    return self.scene_cleanup_error
             except Exception as exc:
-                return f'清理上次抓取场景失败：{exc}'
+                self.scene_cleanup_error = f'清理上次抓取场景失败：{exc}，请重试复位'
+                return self.scene_cleanup_error
             self.scene_cleanup_future = None
         if len(self.poses) != 4:
             return '等待杯子、预抓取、抓取和抬升位姿'
@@ -208,42 +247,86 @@ class CupGraspExecutor(Node):
         return response
 
     def _reset(self, _request, response):
+        if self.scene_cleanup_pending:
+            response.message = 'MoveIt 场景仍在清理，请稍后重试复位'
+            return response
         if self.in_flight or self.phase not in ('WAIT_POSES', 'DONE', 'FAILED'):
             response.message = '抓杯流程仍在运行，不能复位'
             return response
-        if not self.scene_client.service_is_ready():
+        if not (self.scene_client.service_is_ready() and
+                self.scene_query_client.service_is_ready()):
             response.message = 'MoveIt 场景服务离线，无法安全复位抓杯任务'
             return response
         self.phase = 'WAIT_POSES'
         self.poses_locked = False
         self.poses.clear()
         self.pose_received_at.clear()
-        self.return_pose = None
+        self.return_joint_positions = None
         self.failed = False
         self.emergency_stopped = False
         self.failure_message = ''
         self.logged_poses.clear()
         self.last_wait_log = 0
-
-        request = ApplyPlanningScene.Request()
-        request.scene.is_diff = True
-        request.scene.robot_state.is_diff = True
-        for object_id in ('plastic_cup', 'work_table_top'):
-            collision = CollisionObject()
-            collision.id = object_id
-            collision.operation = CollisionObject.REMOVE
-            request.scene.world.collision_objects.append(collision)
-        attached = AttachedCollisionObject()
-        attached.link_name = self.get_parameter('attachment_link').value
-        attached.object.id = 'plastic_cup'
-        attached.object.operation = CollisionObject.REMOVE
-        request.scene.robot_state.attached_collision_objects.append(attached)
-        self.scene_cleanup_future = self.scene_client.call_async(request)
+        self.scene_cleanup_error = None
+        self.scene_cleanup_future = None
+        self.scene_cleanup_pending = True
+        query = GetPlanningScene.Request()
+        query.components.components = (
+            PlanningSceneComponents.WORLD_OBJECT_NAMES |
+            PlanningSceneComponents.ROBOT_STATE_ATTACHED_OBJECTS)
+        future = self.scene_query_client.call_async(query)
+        future.add_done_callback(self._cup_scene_query_done)
 
         response.success = True
-        response.message = '抓杯执行器已复位，请重新识别杯子'
+        response.message = '正在核对并清理上次的 MoveIt 抓取场景'
         self._publish_status()
         return response
+
+    def _cup_scene_query_done(self, future):
+        try:
+            scene = future.result().scene
+            request = ApplyPlanningScene.Request()
+            request.scene.is_diff = True
+            request.scene.robot_state.is_diff = True
+            world_ids = {item.id for item in scene.world.collision_objects}
+            for object_id in ('plastic_cup', 'work_table_top'):
+                if object_id in world_ids:
+                    collision = CollisionObject()
+                    collision.id = object_id
+                    collision.operation = CollisionObject.REMOVE
+                    request.scene.world.collision_objects.append(collision)
+            for existing in scene.robot_state.attached_collision_objects:
+                if existing.object.id == 'plastic_cup':
+                    attached = AttachedCollisionObject()
+                    attached.link_name = existing.link_name
+                    attached.object.id = existing.object.id
+                    attached.object.operation = CollisionObject.REMOVE
+                    request.scene.robot_state.attached_collision_objects.append(attached)
+            if not (request.scene.world.collision_objects or
+                    request.scene.robot_state.attached_collision_objects):
+                self.get_logger().info('MoveIt grab scene is already clear')
+                self.scene_cleanup_pending = False
+                self._publish_status()
+                return
+            self.scene_cleanup_future = self.scene_client.call_async(request)
+            self.scene_cleanup_future.add_done_callback(self._cup_scene_cleanup_done)
+        except Exception as exc:
+            self.scene_cleanup_error = f'读取上次 MoveIt 抓取场景失败：{exc}'
+            self.scene_cleanup_pending = False
+            self.get_logger().error(self.scene_cleanup_error)
+        self._publish_status()
+
+    def _cup_scene_cleanup_done(self, future):
+        try:
+            if not future.result().success:
+                raise RuntimeError('MoveIt rejected removal of existing grasp objects')
+            self.get_logger().info('Previous MoveIt grab scene was cleared')
+        except Exception as exc:
+            self.scene_cleanup_error = f'MoveIt 未能清理上次抓取场景：{exc}'
+            self.get_logger().error(self.scene_cleanup_error)
+        finally:
+            self.scene_cleanup_pending = False
+            self._publish_status()
 
     def _emergency_stop(self, _request, response):
         self.emergency_stopped = True
@@ -283,19 +366,13 @@ class CupGraspExecutor(Node):
     def _begin_grasp(self):
         self.poses_locked = True
         self.phase = 'SCENE'
-        self.return_pose = None
+        self.return_joint_positions = None
         if self.get_parameter('return_to_start').value:
-            link = self.get_parameter('end_effector_link').value
-            transform = self.tf_buffer.lookup_transform(
-                'fr3_link0', link, rclpy.time.Time())
-            pose = PoseStamped()
-            pose.header.frame_id = 'fr3_link0'
-            pose.header.stamp = self.get_clock().now().to_msg()
-            pose.pose.position.x = transform.transform.translation.x
-            pose.pose.position.y = transform.transform.translation.y
-            pose.pose.position.z = transform.transform.translation.z
-            pose.pose.orientation = transform.transform.rotation
-            self.return_pose = pose
+            self.return_joint_positions = self._fresh_joint_positions()
+            initial_positions = ', '.join(
+                f'{self.return_joint_positions[name]:.3f}' for name in ARM_JOINT_NAMES)
+            self.get_logger().info(
+                f'Locked initial FR3 joint positions for return: [{initial_positions}] rad')
         cup = self.poses['cup'].pose.position
         self.get_logger().info(
             f'Locked cup pose at [{cup.x:.3f}, {cup.y:.3f}, {cup.z:.3f}] in fr3_link0')
@@ -400,15 +477,35 @@ class CupGraspExecutor(Node):
         request.max_velocity_scaling_factor = 0.25
         request.max_acceleration_scaling_factor = 0.2
         request.start_state.is_diff = True
-        target_pose = self.return_pose if key == 'return' else self.poses[key]
-        target = self._tcp_target_as_flange(target_pose)
-        request.goal_constraints = [self._pose_constraints(target)]
+        if key == 'return':
+            request.goal_constraints = [self._joint_goal_constraints()]
+        else:
+            target = self._tcp_target_as_flange(self.poses[key])
+            request.goal_constraints = [self._pose_constraints(target)]
         goal.request = request
         goal.planning_options = PlanningOptions()
         goal.planning_options.plan_only = True
         self.in_flight = True
         future = self.move_client.send_goal_async(goal)
         future.add_done_callback(lambda result: self._plan_accepted(result, key))
+
+    def _joint_goal_constraints(self):
+        if self.return_joint_positions is None:
+            raise RuntimeError('未记录抓取开始时的 FR3 关节姿态')
+        tolerance = float(self.get_parameter('return_joint_tolerance').value)
+        if not math.isfinite(tolerance) or not 0.0 < tolerance <= 0.1:
+            raise ValueError('返回关节角容差必须在 0–0.1 rad 之间')
+        constraints = Constraints()
+        constraints.name = 'return_to_initial_fr3_joint_positions'
+        for name in ARM_JOINT_NAMES:
+            joint = JointConstraint()
+            joint.joint_name = name
+            joint.position = self.return_joint_positions[name]
+            joint.tolerance_above = tolerance
+            joint.tolerance_below = tolerance
+            joint.weight = 1.0
+            constraints.joint_constraints.append(joint)
+        return constraints
 
     def _cartesian_plan(self, key):
         if not self.cartesian_client.service_is_ready():
@@ -566,7 +663,7 @@ class CupGraspExecutor(Node):
             self.phase = 'OPEN'
             return
         self.phase = {'grasp': 'CLOSE', 'lift': (
-            'RETURN' if self.return_pose is not None else 'DONE'),
+            'RETURN' if self.return_joint_positions is not None else 'DONE'),
             'return': 'DONE'}[key]
         if self.phase == 'DONE':
             self.get_logger().info('Cup grasp sequence completed')

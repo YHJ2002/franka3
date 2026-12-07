@@ -100,6 +100,7 @@ def generate_launch_description():
         launch_arguments={
             'use_sim_time': 'false',
             'auto_start': 'false',
+            'joint_state_topic': '/franka/joint_states',
             'end_effector_link': moveit_profile.get('end_effector_link', 'fr3_link8'),
             'attachment_link': moveit_profile.get('attachment_link', 'fr3_link8'),
             'touch_links': moveit_profile.get('touch_links', 'fr3_link8'),

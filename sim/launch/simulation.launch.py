@@ -191,6 +191,7 @@ def generate_launch_description():
         include('task_coordinator.launch.py', {
             'use_sim_time': 'true',
             'auto_start': LaunchConfiguration('auto_start'),
+            'joint_state_topic': '/joint_states',
         }),
         spawn_robot,
         spawn_cup,
