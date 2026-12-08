@@ -1,5 +1,6 @@
 import math
 import os
+import json
 
 import yaml
 from ament_index_python.packages import get_package_share_directory
@@ -32,6 +33,9 @@ def generate_launch_description():
     chips_profile_path = os.path.join(config_dir, 'chips_grasp.yaml')
     with open(chips_profile_path, encoding='utf-8') as chips_file:
         chips_profile = yaml.safe_load(chips_file)
+    crucible_profile_path = os.path.join(config_dir, 'crucible_grasp.yaml')
+    with open(crucible_profile_path, encoding='utf-8') as crucible_file:
+        crucible_profile = yaml.safe_load(crucible_file)
 
     robot = profile['robot']
     camera = profile['camera']
@@ -41,6 +45,9 @@ def generate_launch_description():
     cup = profile['workcell']['cup_geometry']
     chips_object = chips_profile['object']
     chips_grasp = chips_profile['grasp']
+    crucible_sizes = crucible_profile['sizes']
+    crucible_grasp = crucible_profile['grasp']
+    default_crucible = crucible_sizes['small']
     gripper = profile['gripper']
     expected_distro = profile['expected_ros_distro']
 
@@ -105,6 +112,22 @@ def generate_launch_description():
         launch_arguments={
             'use_sim_time': 'false',
             'auto_start': 'false',
+            'node_name': 'cup_grasp_executor',
+            'object_name': 'cup',
+            'collision_shape': 'cylinder',
+            'collision_object_id': 'plastic_cup',
+            'table_collision_id': 'work_table_top',
+            'require_object_contact_feedback': 'false',
+            'object_contact_min_width': '0.0',
+            'object_contact_max_width': '0.0',
+            'gripper_close_mode': 'position',
+            'grasp_direction_yaws_deg': '0,90,180,270',
+            'scene_obstacles_json': '[]',
+            'object_pose_topic': '/perception/cup_pose',
+            'pregrasp_topic': '/grasp/pregrasp_pose',
+            'grasp_topic': '/grasp/grasp_pose',
+            'lift_topic': '/grasp/lift_pose',
+            'detection_status_topic': '/perception/cup_detection_status',
             'joint_state_topic': '/franka/joint_states',
             'pose_timeout_seconds': LaunchConfiguration('cup_pose_timeout_seconds'),
             'grasp_planner': LaunchConfiguration('grasp_planner'),
@@ -166,6 +189,86 @@ def generate_launch_description():
             'grasp_topic': '/grasp/chips/grasp_pose',
             'lift_topic': '/grasp/chips/lift_pose',
             'detection_status_topic': '/perception/chips_detection_status',
+        }.items(),
+        condition=IfCondition(LaunchConfiguration('start_grasp_executor')),
+    )
+
+    crucible_pose_generator = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(
+            os.path.join(package_share, 'launch', 'grasp_pose.launch.py')),
+        launch_arguments={
+            'grasp_variant': 'real',
+            'use_sim_time': 'false',
+            'cup_height': str(default_crucible['height_m']),
+            'pregrasp_distance': str(crucible_grasp['pregrasp_distance_m']),
+            'lift_height': str(crucible_grasp['lift_height_m']),
+            'node_name': 'crucible_grasp_pose_generator',
+            'cup_pose_topic': '/perception/crucible_pose',
+            'pregrasp_topic': '/grasp/crucible/pregrasp_pose',
+            'grasp_topic': '/grasp/crucible/grasp_pose',
+            'lift_topic': '/grasp/crucible/lift_pose',
+        }.items(),
+        condition=IfCondition(LaunchConfiguration('start_grasp_executor')),
+    )
+
+    crucible_task_coordinator = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(
+            os.path.join(package_share, 'launch', 'task_coordinator.launch.py')),
+        launch_arguments={
+            'use_sim_time': 'false',
+            'auto_start': 'false',
+            'return_to_start': 'false',
+            'joint_state_topic': '/franka/joint_states',
+            'pose_timeout_seconds': LaunchConfiguration('cup_pose_timeout_seconds'),
+            'grasp_planner': LaunchConfiguration('grasp_planner'),
+            'end_effector_link': moveit_profile.get('end_effector_link', 'fr3_link8'),
+            'attachment_link': moveit_profile.get('attachment_link', 'fr3_link8'),
+            'touch_links': moveit_profile.get('touch_links', 'fr3_link8'),
+            'tcp_x': str(tcp['translation_m'][0]),
+            'tcp_y': str(tcp['translation_m'][1]),
+            'tcp_z': str(tcp['translation_m'][2]),
+            'tcp_qx': str(tcp['quaternion_xyzw'][0]),
+            'tcp_qy': str(tcp['quaternion_xyzw'][1]),
+            'tcp_qz': str(tcp['quaternion_xyzw'][2]),
+            'tcp_qw': str(tcp['quaternion_xyzw'][3]),
+            'cup_height': str(default_crucible['height_m']),
+            'cup_radius': str(default_crucible['diameter_m'] / 2.0),
+            'grasp_width': str(default_crucible['diameter_m'] - 0.001),
+            'gripper_max_effort': str(crucible_grasp['gripper']['ros_contact_effort']),
+            'gripper_open_width': str(gripper['maximum_width']),
+            'node_name': 'crucible_grasp_executor',
+            'object_name': '陶瓷坩埚',
+            'collision_shape': 'cylinder',
+            'collision_object_id': 'selected_crucible',
+            'table_collision_id': 'work_table_top',
+            'require_object_contact_feedback': 'true',
+            'object_contact_min_width': str(
+                default_crucible['diameter_m'] - crucible_grasp['gripper']['contact_tolerance_m']),
+            'object_contact_max_width': str(
+                default_crucible['diameter_m'] + crucible_grasp['gripper']['contact_tolerance_m']),
+            'gripper_close_mode': crucible_grasp['gripper']['mode'],
+            'scene_obstacles_json': '[]',
+            'grasp_direction_yaws_deg': ','.join(
+                str(value) for value in crucible_grasp['yaw_angles_deg']),
+            'full_cartesian_grasp_evaluation': 'true',
+            'collision_check_descent_only': str(
+                crucible_grasp['collision_check_descent_only']).lower(),
+            'gripper_collision_boxes_json': json.dumps(
+                crucible_grasp['gripper_collision_boxes_tcp']),
+            'minimum_grasp_clearance_m': str(crucible_grasp['minimum_clearance_m']),
+            'scene_obstacle_margin_m': str(crucible_grasp['scene_obstacle_margin_m']),
+            'cartesian_path_max_step_m': str(crucible_grasp['cartesian_max_step_m']),
+            'cartesian_revolute_jump_threshold_rad': str(
+                crucible_grasp['revolute_jump_threshold_rad']),
+            'pregrasp_joint_tolerance_rad': str(
+                crucible_grasp['pregrasp_joint_tolerance_rad']),
+            'validated_path_start_tolerance_rad': str(
+                crucible_grasp['validated_path_start_tolerance_rad']),
+            'object_pose_topic': '/perception/crucible_pose',
+            'pregrasp_topic': '/grasp/crucible/pregrasp_pose',
+            'grasp_topic': '/grasp/crucible/grasp_pose',
+            'lift_topic': '/grasp/crucible/lift_pose',
+            'detection_status_topic': '/perception/crucible_detection_status',
         }.items(),
         condition=IfCondition(LaunchConfiguration('start_grasp_executor')),
     )
@@ -296,7 +399,7 @@ def generate_launch_description():
             if abs(q_norm - 1.0) > 0.01:
                 raise RuntimeError('The flange-to-TCP quaternion must be normalized')
             chip_dimensions = [chips_object.get(name) for name in (
-                'length_m', 'width_m', 'thickness_m', 'center_z_m')]
+                'length_m', 'width_m', 'thickness_m', 'table_z_hint_m')]
             chip_values = [chips_grasp.get(name) for name in (
                 'opening_m', 'pregrasp_distance_m', 'lift_height_m')]
             if (not all(value is not None and math.isfinite(float(value))
@@ -390,6 +493,8 @@ def generate_launch_description():
                 'continuous_cup_detection': LaunchConfiguration('continuous_cup_detection'),
                 'cup_height': LaunchConfiguration('cup_height'),
                 'cup_radius': LaunchConfiguration('cup_radius'),
+                'chips_table_z_hint_m': str(chips_object['table_z_hint_m']),
+                'chips_thickness_m': str(chips_object['thickness_m']),
                 'debug_save_every_n': LaunchConfiguration('debug_save_every_n'),
             }.items(),
         ),
@@ -397,18 +502,26 @@ def generate_launch_description():
             PythonLaunchDescriptionSource(
                 os.path.join(package_share, 'launch', 'grasp_pose.launch.py')),
             launch_arguments={
-                'use_sim_time': 'false', 'grasp_variant': 'real',
+                'use_sim_time': 'false',
+                'grasp_variant': 'real',
+                'node_name': 'grasp_pose_generator',
+                'cup_pose_topic': '/perception/cup_pose',
+                'pregrasp_topic': '/grasp/pregrasp_pose',
+                'grasp_topic': '/grasp/grasp_pose',
+                'lift_topic': '/grasp/lift_pose',
                 'pregrasp_distance': LaunchConfiguration('pregrasp_distance'),
                 'lift_height': LaunchConfiguration('lift_height'),
                 'cup_height': LaunchConfiguration('cup_height'),
             }.items(),
         ),
         chips_pose_generator,
+        crucible_pose_generator,
         franka_driver,
         spawn_motion_controller,
         move_group,
         real_gripper_adapter,
         task_coordinator,
         chips_task_coordinator,
+        crucible_task_coordinator,
         workbench,
     ])

@@ -10,6 +10,7 @@ import secrets
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 import webbrowser
@@ -54,6 +55,9 @@ from tf2_ros import Buffer, TransformException, TransformListener
 UI_DIR = Path(__file__).resolve().parent
 PACKAGE_DIR = (UI_DIR.parent if (UI_DIR.parent / 'vision').is_dir()
                else UI_DIR.parents[1] / 'config' / 'grasp_simulation')
+sys.path.insert(0, str(PACKAGE_DIR / 'vision'))
+from object_geometry import UncertainCrucible, crucible_geometry, mask_points, table_plane
+
 BASE_FRAME = 'fr3_link0'
 DETECTOR_ADDRESS = 'tcp://127.0.0.1:5560'
 VGGT_ADDRESS = 'tcp://127.0.0.1:5563'
@@ -168,6 +172,8 @@ class Console(Node):
         self.cup_config = config['workcell']['cup_geometry']
         chips_profile_path = PACKAGE_DIR / 'config' / 'chips_grasp.yaml'
         self.chips_config = yaml.safe_load(chips_profile_path.read_text(encoding='utf-8'))
+        crucible_profile_path = PACKAGE_DIR / 'config' / 'crucible_grasp.yaml'
+        self.crucible_config = yaml.safe_load(crucible_profile_path.read_text(encoding='utf-8'))
         self.bridge = CvBridge()
         self.frames = deque(maxlen=75)
         self.wrist_frames = deque(maxlen=8)
@@ -188,12 +194,17 @@ class Console(Node):
         self.chips = None
         self.cup_task = None
         self.chips_task = None
+        self.crucible_task = None
         self.cup_run = None
         self.chips_run = None
+        self.crucible_run = None
         self.cup_start_requested = False
         self.chips_start_requested = False
+        self.crucible_start_requested = False
         self.emergency_stop_latched = False
+        self.emergency_stop_operation_lock = threading.Lock()
         self.cup_scan = None
+        self.crucible_scan = None
         self.chips_scan = None
         self.joints = None
         self.masks = deque(maxlen=12)
@@ -227,14 +238,20 @@ class Console(Node):
                                  self.on_chips_scan_status, 10)
         self.create_subscription(String, '/cup_grasp_executor/status', self.on_cup_task, 1)
         self.create_subscription(String, '/chips_grasp_executor/status', self.on_chips_task, 1)
+        self.create_subscription(
+            String, '/crucible_grasp_executor/status', self.on_crucible_task, 1)
         self.cup_start = self.create_client(Trigger, '/cup_grasp_executor/start')
         self.cup_reset = self.create_client(Trigger, '/cup_grasp_executor/reset')
         self.chips_start = self.create_client(Trigger, '/chips_grasp_executor/start')
         self.chips_reset = self.create_client(Trigger, '/chips_grasp_executor/reset')
+        self.crucible_start = self.create_client(Trigger, '/crucible_grasp_executor/start')
+        self.crucible_reset = self.create_client(Trigger, '/crucible_grasp_executor/reset')
         self.cup_emergency_stop = self.create_client(
             Trigger, '/cup_grasp_executor/emergency_stop')
         self.chips_emergency_stop = self.create_client(
             Trigger, '/chips_grasp_executor/emergency_stop')
+        self.crucible_emergency_stop = self.create_client(
+            Trigger, '/crucible_grasp_executor/emergency_stop')
         self.emergency_stop_client = self.create_client(Trigger, '/robot/emergency_stop')
         self.emergency_stop_reset_client = self.create_client(
             Trigger, '/robot/emergency_stop/reset')
@@ -242,6 +259,12 @@ class Console(Node):
             SetParameters, '/cup_grasp_executor/set_parameters')
         self.chips_parameters = self.create_client(
             SetParameters, '/chips_grasp_executor/set_parameters')
+        self.crucible_parameters = self.create_client(
+            SetParameters, '/crucible_grasp_executor/set_parameters')
+        self.crucible_pose_parameters = self.create_client(
+            SetParameters, '/crucible_grasp_pose_generator/set_parameters')
+        self.crucible_pose_pub = self.create_publisher(
+            PoseStamped, '/perception/crucible_pose', 10)
         self.cup_scan_client = self.create_client(Trigger, '/vision_ros_bridge/detect_cup')
         self.chips_scan_client = self.create_client(Trigger, '/vision_ros_bridge/detect_chips')
         self.create_subscription(Image, '/perception/cup_mask', self.on_mask, 5)
@@ -361,7 +384,7 @@ class Console(Node):
             initial_text = ', '.join(f'{value * 1000:.1f}' for value in initial_pose)
             succeeded = state['phase'] == 'DONE'
             outcome = '完成' if succeeded else f"失败：{state.get('reason', '')}"
-            label = '抓杯' if target == 'cup' else '抓薯片'
+            label = {'cup': '抓杯', 'chips': '抓薯片', 'crucible': '抓坩埚'}[target]
             self.add_log(
                 f'{label}任务{outcome} · 末端初始 XYZ [{initial_text}] mm · '
                 f'末端结束 XYZ [{final_text}] mm · 用时 {elapsed:.1f} s',
@@ -372,6 +395,9 @@ class Console(Node):
 
     def on_chips_task(self, msg):
         self._on_object_task(msg, 'chips')
+
+    def on_crucible_task(self, msg):
+        self._on_object_task(msg, 'crucible')
 
     def on_cup_scan_status(self, msg):
         try:
@@ -523,14 +549,18 @@ class Console(Node):
         return {**(primary or {}), 'coordinates': coordinates, 'camera': camera, 'box': box,
                 'image_frame': frame['id']}
 
-    def locate_text(self, phrase, source='rs', camera='fixed'):
+    def locate_text(self, phrase, source='rs', camera='fixed',
+                    box_threshold=0.30, text_threshold=0.25,
+                    frame=None, include_model_depth=True, return_masks=False):
         if not isinstance(phrase, str) or not 0 < len(phrase.strip()) <= 200:
             raise ValueError('请输入 1–200 字符的目标描述')
         if source not in ('rs', 'vggt'):
             raise ValueError('未知定位深度源')
         if camera not in CAMERA_ROLES:
             raise ValueError('未知定位相机')
-        frame = self.camera_frame(camera)
+        frame = frame or self.camera_frame(camera)
+        if frame.get('camera') != camera:
+            raise ValueError('定位图像与指定相机不一致')
         self.add_log(f'{camera} 相机开始文本定位：{phrase.strip()}')
         with zmq.Context.instance().socket(zmq.REQ) as socket:
             socket.setsockopt(zmq.LINGER, 0)
@@ -539,8 +569,14 @@ class Console(Node):
             socket.setsockopt(zmq.RCVTIMEO, 18000)
             socket.connect(DETECTOR_ADDRESS)
             try:
-                socket.send_json({'command': 'locate_text', 'phrase': phrase.strip(),
-                                  'color': base64.b64encode(frame['jpeg']).decode('ascii')})
+                socket.send_json({
+                    'command': 'locate_text',
+                    'phrase': phrase.strip(),
+                    'box_threshold': float(box_threshold),
+                    'text_threshold': float(text_threshold),
+                    'return_masks': return_masks,
+                    'color': base64.b64encode(frame['jpeg']).decode('ascii'),
+                })
             except zmq.Again as exc:
                 self.add_log('文本定位服务未响应', 'WARN')
                 raise Unavailable('GroundingDINO 服务离线，请启动服务') from exc
@@ -566,9 +602,11 @@ class Console(Node):
             u, v = (x0 + x1) // 2, (y0 + y1) // 2
             detections.append({'label': item['label'], 'box': [x0, y0, x1 - x0, y1 - y0],
                                'u': u, 'v': v, 'point': None})
+            if return_masks:
+                detections[-1]['mask'] = item.get('mask')
         detections.sort(key=lambda item: (item['u'], item['v']))
         position_error = None
-        if detections:
+        if detections and not return_masks:
             try:
                 transform = self.camera_to_base(camera, frame)
                 if transform is None:
@@ -577,11 +615,14 @@ class Console(Node):
                 position_error = str(exc)
                 transform = None
             sensor_depth = sensor_depth_z16(frame).astype(np.float32) * 0.1
-            try:
-                model_depth = self.localization_model_depth(frame, camera)
-                model_error = None
-            except Unavailable as exc:
-                model_depth, model_error = None, str(exc)
+            if include_model_depth:
+                try:
+                    model_depth = self.localization_model_depth(frame, camera)
+                    model_error = None
+                except Unavailable as exc:
+                    model_depth, model_error = None, str(exc)
+            else:
+                model_depth, model_error = None, None
             for item in detections:
                 x, y, w, h = item['box']
                 box = [x, y, x + w, y + h]
@@ -698,8 +739,13 @@ class Console(Node):
         frame_id = stamp_key(msg.header.stamp)
         with self.lock:
             masks = self.masks if target == 'cup' else self.chips_masks
-            image = next((mask for mask in reversed(masks)
-                          if stamp_key(mask.header.stamp) == frame_id), None)
+            scan_entry = self.cup_scan if target == 'cup' else self.chips_scan
+            scan = scan_entry[1] if scan_entry else None
+        if (not scan or scan.get('state') != 'detected' or
+                scan.get('image_frame') != frame_id):
+            raise Unavailable(f'正在等待本次{target_label}识别对应的最新位姿')
+        image = next((mask for mask in reversed(masks)
+                      if stamp_key(mask.header.stamp) == frame_id), None)
         if image is None:
             raise Unavailable(f'{target_label}定位和分割帧尚未对齐，请重试')
         frame = self.frame(frame_id)
@@ -752,38 +798,57 @@ class Console(Node):
             pickplace = json.loads(json.dumps(self.pickplace_state))
             cup_task = self.cup_task
             chips_task = self.chips_task
+            crucible_task = self.crucible_task
             cup_start_requested = self.cup_start_requested
             chips_start_requested = self.chips_start_requested
+            crucible_start_requested = self.crucible_start_requested
             cup_scan = self.cup_scan
             chips_scan = self.chips_scan
+            crucible_scan = self.crucible_scan
         cup_state = cup_task[1] if cup_task and now - cup_task[0] < 2 else None
         chips_state = chips_task[1] if chips_task and now - chips_task[0] < 2 else None
+        crucible_state = (crucible_task[1]
+                          if crucible_task and now - crucible_task[0] < 2 else None)
         cup_active = cup_start_requested or (
             (cup_state['phase'] not in ('WAIT_POSES', 'DONE', 'FAILED')) if cup_state
             else 'cup_grasp_executor' in nodes)
         chips_active = chips_start_requested or (
             (chips_state['phase'] not in ('WAIT_POSES', 'DONE', 'FAILED')) if chips_state
             else 'chips_grasp_executor' in nodes)
+        crucible_active = crucible_start_requested or (
+            (crucible_state['phase'] not in ('WAIT_POSES', 'DONE', 'FAILED'))
+            if crucible_state else 'crucible_grasp_executor' in nodes)
         cup_scan_state = cup_scan[1] if cup_scan and now - cup_scan[0] < 120 else None
         chips_scan_state = chips_scan[1] if chips_scan and now - chips_scan[0] < 120 else None
+        crucible_scan_state = (crucible_scan[1]
+                               if crucible_scan and now - crucible_scan[0] < 600
+                               else None)
         chips_object = self.chips_config['object']
         chips_grasp = self.chips_config['grasp']
         state = {'camera': cameras['fixed'], 'cameras': cameras,
                 'detection': bool((cup and now - cup[0] < 30) or
-                                  (self.chips and now - self.chips[0] < 30)),
+                                  (self.chips and now - self.chips[0] < 30) or
+                                  crucible_scan_state),
                 'arm': bool(joint_state and now - joint_state[0] < 2),
                 'moveit': self.planner.service_is_ready(), 'gripper': self.hand.server_is_ready(),
                 'gripper_move': self.hand_move.server_is_ready(),
-                'task_active': cup_active or chips_active,
+                'task_active': cup_active or chips_active or crucible_active,
                 'cup_task': cup_state,
                 'chips_task': chips_state,
+                'crucible_task': crucible_state,
                 'cup_reset_ready': self.cup_reset.service_is_ready(),
                 'chips_reset_ready': self.chips_reset.service_is_ready(),
+                'crucible_reset_ready': self.crucible_reset.service_is_ready(),
                 'chips_scan_ready': self.chips_scan_client.service_is_ready(),
+                'crucible_executor_ready': (
+                    self.crucible_start.service_is_ready() and
+                    self.crucible_parameters.service_is_ready() and
+                    self.crucible_pose_parameters.service_is_ready()),
                 'emergency_stop_latched': self.emergency_stop_latched,
                 'emergency_stop_ready': self.emergency_stop_client.service_is_ready(),
                 'cup_scan': cup_scan_state,
                 'chips_scan': chips_scan_state,
+                'crucible_scan': crucible_scan_state,
                 'cup_defaults': {
                     'height_mm': float(self.cup_config['height_m']) * 1000,
                     'diameter_mm': float(self.cup_config['diameter_m']) * 1000,
@@ -796,11 +861,23 @@ class Console(Node):
                     'length_mm': round(float(chips_object['length_m']) * 1000, 1),
                     'width_mm': round(float(chips_object['width_m']) * 1000, 1),
                     'thickness_mm': round(float(chips_object['thickness_m']) * 1000, 1),
-                    'center_z_mm': round(float(chips_object['center_z_m']) * 1000, 1),
                     'gripper_width_mm': round(float(chips_grasp['opening_m']) * 1000, 1),
                     'pregrasp_distance_mm': round(
                         float(chips_grasp['pregrasp_distance_m']) * 1000, 1),
                     'lift_height_mm': round(float(chips_grasp['lift_height_m']) * 1000, 1),
+                },
+                'crucible_defaults': {
+                    'sizes': {
+                        name: {
+                            'diameter_mm': round(float(size['diameter_m']) * 1000, 1),
+                            'height_mm': round(float(size['height_m']) * 1000, 1),
+                        }
+                        for name, size in self.crucible_config['sizes'].items()
+                    },
+                    'gripper_force_raw': int(
+                        self.crucible_config['grasp']['gripper']['force_raw']),
+                    'direction_yaws_deg': list(
+                        self.crucible_config['grasp']['yaw_angles_deg']),
                 },
                 'pickplace_active': pickplace.get('running', False),
                 'pickplace': pickplace,
@@ -861,6 +938,351 @@ class Console(Node):
         self.add_log(f'收到手动识别{target_label}请求')
         return {'request_id': request_id, 'state': 'queued',
                 'message': f'已请求下一帧固定相机画面进行{target_label}检测'}
+
+    def _locate_crucible_candidates(self, candidates, frame):
+        if not candidates:
+            return [], []
+        rotation, translation = self.transform(frame)
+        camera = (frame['k'], frame['d'], frame['model'], rotation, translation)
+        depth = frame['depth']
+        detection = self.crucible_config['detection']
+        foreground = np.zeros(depth.shape, dtype=bool)
+        instances = []
+        unresolved = []
+        for item in candidates:
+            number = item['number']
+            x, y, width, height = item['box']
+            region = depth[y:y + height, x:x + width]
+            valid = region[np.isfinite(region) & (region > 0.05) & (region < 2.0)]
+            if valid.size >= 20:
+                scale = float(np.median(valid))
+                diagonal = scale * math.hypot(width / frame['k'][0, 0],
+                                              height / frame['k'][1, 1])
+                if not detection['min_projected_diagonal_m'] <= diagonal <= detection['max_projected_diagonal_m']:
+                    self.add_log(f'坩埚候选 #{number} 排除，投影对角线 {diagonal * 1000:.1f} mm')
+                    continue
+            encoded = item.get('mask')
+            mono = (cv2.imdecode(np.frombuffer(base64.b64decode(encoded), dtype=np.uint8),
+                                 cv2.IMREAD_GRAYSCALE) if encoded else None)
+            if mono is None or mono.shape != depth.shape:
+                unresolved.append(number)
+                self.add_log(f'坩埚候选 #{number} 分割点不足', 'WARN')
+                continue
+            x0, y0, box_width, box_height = item['box']
+            box_mask = np.zeros(depth.shape, dtype=np.uint8)
+            box_mask[y0:y0 + box_height, x0:x0 + box_width] = (
+                mono[y0:y0 + box_height, x0:x0 + box_width] > 0)
+            if np.count_nonzero(box_mask) < 45:
+                unresolved.append(number)
+                self.add_log(f'坩埚候选 #{number} 分割点不足', 'WARN')
+                continue
+            component_count, labels, stats, _ = cv2.connectedComponentsWithStats(
+                box_mask, connectivity=8)
+            if component_count > 1:
+                largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+                mask = labels == largest
+            else:
+                mask = box_mask.astype(bool)
+            if mask.sum() < 45:
+                unresolved.append(number)
+                continue
+            foreground |= mask
+            instances.append((item, mask))
+        if not instances:
+            return [], unresolved
+        plane = table_plane(depth, foreground, *camera,
+                            seed_z=float(self.crucible_config['grasp']['table_z_hint_m']))
+        accepted = []
+        for item, mask in instances:
+            try:
+                geometry = crucible_geometry(mask_points(depth, mask, *camera), plane,
+                                             self.crucible_config['sizes'])
+            except ValueError as exc:
+                self.add_log(f"坩埚候选 #{item['number']} 排除 · {exc}", 'WARN')
+                if isinstance(exc, UncertainCrucible):
+                    unresolved.append(item['number'])
+                continue
+            point = {'u': item['u'], 'v': item['v'], 'xyz': geometry['xyz'],
+                     'frame': BASE_FRAME, 'image_frame': frame['id']}
+            label = '小坩埚' if geometry['size'] == 'small' else '大坩埚'
+            self.add_log(
+                f"坩埚候选 #{item['number']} · {label} · "
+                f"拟合直径 {geometry['radius_m'] * 2000:.1f} mm · "
+                f"实测高度 {geometry['measured_height_m'] * 1000:.1f} mm · "
+                f"桌面 Z {geometry['table_z'] * 1000:.1f} mm")
+            accepted.append({**{key: value for key, value in item.items() if key != 'mask'},
+                             'point': point, 'coordinates': {'rs': point},
+                             'geometry': geometry, 'label': label})
+        for number, item in enumerate(accepted, 1):
+            item['number'] = number
+        return accepted, unresolved
+
+    def scan_crucibles(self):
+        status = self.status()
+        if status['task_active'] or status['pickplace_active']:
+            raise Unavailable('当前有抓取任务正在执行，不能识别坩埚')
+        if not status['camera']:
+            raise Unavailable('固定相机没有新鲜 RGB-D 画面')
+        detection = self.crucible_config['detection']
+        with self.lock:
+            self.crucible_scan = None
+        try:
+            frame = self.camera_frame('fixed')
+            crucible_result = self.locate_text(
+                detection['prompt'], 'rs', 'fixed',
+                detection['box_threshold'], detection['text_threshold'],
+                frame=frame, include_model_depth=False, return_masks=True)
+            cup_result = self.locate_text(
+                detection['fallback_prompt'], 'rs', 'fixed',
+                detection['fallback_box_threshold'],
+                detection['fallback_text_threshold'],
+                frame=frame, include_model_depth=False, return_masks=True)
+            result = {**crucible_result, 'targets': []}
+            candidates = []
+            for item in crucible_result.get('targets', []) + cup_result.get('targets', []):
+                box = item['box']
+                x, y, width, height = box
+                duplicate = False
+                for previous in candidates:
+                    px, py, pwidth, pheight = previous['box']
+                    left, top = max(x, px), max(y, py)
+                    right = min(x + width, px + pwidth)
+                    bottom = min(y + height, py + pheight)
+                    intersection = max(0, right - left) * max(0, bottom - top)
+                    union = width * height + pwidth * pheight - intersection
+                    if union and intersection / union >= 0.35:
+                        duplicate = True
+                        break
+                if not duplicate:
+                    candidates.append(item)
+            candidates.sort(key=lambda item: (item['u'], item['v']))
+            for number, item in enumerate(candidates, 1):
+                item['number'] = number
+            result['targets'], result['unresolved'] = self._locate_crucible_candidates(
+                candidates, frame)
+        except Unavailable:
+            raise
+        except (TypeError, ValueError, KeyError) as exc:
+            raise Unavailable(f'坩埚识别失败：{exc}') from exc
+        with self.lock:
+            self.crucible_scan = (time.monotonic(), result)
+        count = len(result.get('targets', []))
+        self.add_log(f'坩埚识别完成，发现 {count} 个候选目标')
+        return {
+            **result,
+            'target': 'crucible',
+            'message': f'已识别 {count} 个坩埚候选，请按序号选择目标',
+        }
+
+    def start_crucible_task(self, body):
+        if body.get('target') != 'crucible':
+            raise ValueError('坩埚任务目标无效')
+        if not self.crucible_config['grasp'].get('execution_enabled', False):
+            raise Unavailable('坩埚抓取配置当前已禁用执行')
+        task_mode = str(body.get('task_mode', '')).strip().lower()
+        if task_mode not in ('pick', 'return', 'place'):
+            raise ValueError('未知坩埚任务模式')
+        if task_mode == 'place':
+            point = body.get('placement_xyz')
+            if (not isinstance(point, list) or len(point) != 3 or
+                    not np.isfinite(np.asarray(point, dtype=float)).all()):
+                raise ValueError('坩埚任务所需的目标坐标无效')
+        sizes = self.crucible_config['sizes']
+        target_number = body.get('target_number')
+        if type(target_number) is not int or target_number < 1:
+            raise ValueError('请从本次识别结果中选择一个坩埚序号')
+        with self.lock:
+            scan = self.crucible_scan
+        if not scan or time.monotonic() - scan[0] > 600:
+            raise Unavailable('坩埚识别结果已过期，请重新识别')
+        if body.get('image_frame') != scan[1]['id']:
+            raise Unavailable('坩埚选择与当前识别帧不一致，请重新选择')
+        if scan[1].get('unresolved'):
+            raise Unavailable('有尺寸接近坩埚的候选未能可靠定位，请重新识别')
+        detections = scan[1].get('targets', [])
+        selected = next((item for item in detections
+                         if item.get('number') == target_number), None)
+        if selected is None:
+            raise ValueError('所选坩埚序号不在当前识别结果中')
+        if not self.pickplace_lock.acquire(blocking=False):
+            raise Unavailable('另一个抓放任务正在执行')
+        try:
+            if not self.gripper_lock.acquire(blocking=False):
+                raise Unavailable('夹爪正在处理其他请求')
+            try:
+                status = self.status()
+                if status['task_active']:
+                    raise Unavailable('已有抓取任务正在执行')
+                if status.get('target_motion_active') or status.get('pickplace_active'):
+                    raise Unavailable('机械臂正执行其他运动任务')
+                if status['emergency_stop_latched']:
+                    raise Unavailable('全局急停仍处于锁定状态')
+                if not status['arm']:
+                    raise Unavailable('等待新鲜的机械臂关节状态')
+                if not (self.crucible_start.service_is_ready() and
+                        self.crucible_parameters.service_is_ready() and
+                        self.crucible_pose_parameters.service_is_ready()):
+                    raise Unavailable('坩埚抓取执行器接口离线')
+                if not status['moveit'] or not status['gripper'] or not status['gripper_move']:
+                    raise Unavailable('MoveIt 或夹爪动作接口尚未就绪')
+                if not status['crucible_executor_ready']:
+                    raise Unavailable('坩埚抓取执行器尚未就绪')
+                geometry = selected['geometry']
+                size_name = geometry['size']
+                if body.get('crucible_size') != size_name:
+                    raise ValueError('所选坩埚型号与点云测量不符，请核对')
+                size = sizes[size_name]
+                grasp = self.crucible_config['grasp']
+                gripper = grasp['gripper']
+                object_xyz = np.asarray(geometry['xyz'], dtype=float)
+                placement = (np.asarray(body['placement_xyz'], dtype=float)
+                             if task_mode == 'place' else None)
+                if (not np.isfinite(object_xyz).all() or
+                        np.max(np.abs(object_xyz)) > 2.0):
+                    raise ValueError('坩埚抓取坐标必须是有效的基座系米制坐标')
+                if placement is not None and (
+                        not np.isfinite(placement).all() or np.max(np.abs(placement)) > 2.0):
+                    raise ValueError('坩埚放置坐标必须是有效的基座系米制坐标')
+
+                height = float(size['height_m'])
+                diameter = float(size['diameter_m'])
+                margin = float(grasp['scene_obstacle_margin_m'])
+                obstacles = []
+                for item in detections:
+                    if item['number'] == target_number:
+                        continue
+                    neighbor = item['geometry']
+                    nominal_radius = float(sizes[neighbor['size']]['diameter_m']) * 0.5
+                    nominal_height = float(neighbor['height_m'])
+                    top = max(nominal_height, float(neighbor['measured_height_m']))
+                    center = [*neighbor['xyz'][:2], neighbor['table_z'] + top * 0.5]
+                    obstacles.append({
+                        'xyz': center,
+                        'height_m': top,
+                        'radius_m': max(nominal_radius, neighbor['radius_m']),
+                        'number': item['number'],
+                    })
+
+                parameters = {
+                    'cup_height': height,
+                    'cup_radius': diameter * 0.5,
+                    'grasp_width': diameter - 0.001,
+                    'gripper_max_effort': float(gripper['ros_contact_effort']),
+                    'gripper_close_mode': gripper['mode'],
+                    'require_object_contact_feedback': bool(
+                        gripper['require_contact_feedback']),
+                    'object_contact_min_width': diameter - float(
+                        gripper['contact_tolerance_m']),
+                    'object_contact_max_width': diameter + float(
+                        gripper['contact_tolerance_m']),
+                    'grasp_direction_yaws_deg': ','.join(
+                        str(value) for value in grasp['yaw_angles_deg']),
+                    'scene_obstacles_json': json.dumps(obstacles),
+                    'scene_obstacle_margin_m': margin,
+                    'full_cartesian_grasp_evaluation': True,
+                    'collision_check_descent_only': bool(
+                        grasp['collision_check_descent_only']),
+                    'gripper_collision_boxes_json': json.dumps(
+                        grasp['gripper_collision_boxes_tcp']),
+                    'minimum_grasp_clearance_m': float(
+                        grasp['minimum_clearance_m']),
+                    'cartesian_path_max_step_m': float(
+                        grasp['cartesian_max_step_m']),
+                    'cartesian_revolute_jump_threshold_rad': float(
+                        grasp['revolute_jump_threshold_rad']),
+                    'pregrasp_joint_tolerance_rad': float(
+                        grasp['pregrasp_joint_tolerance_rad']),
+                    'validated_path_start_tolerance_rad': float(
+                        grasp['validated_path_start_tolerance_rad']),
+                    'manual_pose_enabled': False,
+                    'manual_pregrasp_height': float(grasp['pregrasp_distance_m']),
+                    'manual_lift_height': float(grasp['lift_height_m']),
+                    'return_to_start': task_mode in ('return', 'place'),
+                    'manual_place_enabled': task_mode == 'place',
+                    'manual_place_x': float(placement[0]) if placement is not None else 0.0,
+                    'manual_place_y': float(placement[1]) if placement is not None else 0.0,
+                    'manual_place_z': float(placement[2]) if placement is not None else 0.0,
+                }
+
+                def set_parameters(client, values, label):
+                    request = SetParameters.Request()
+                    request.parameters = [
+                        Parameter(name=name, value=value).to_parameter_msg()
+                        for name, value in values.items()]
+                    response = self.wait(client.call_async(request), 4)
+                    failed = next((result for result in response.results
+                                   if not result.successful), None)
+                    if failed:
+                        raise Unavailable(f'{label}未接受参数：{failed.reason}')
+
+                set_parameters(self.crucible_pose_parameters, {
+                    'cup_height': height,
+                    'pregrasp_distance': float(grasp['pregrasp_distance_m']),
+                }, '坩埚位姿生成器')
+                set_parameters(self.crucible_parameters, parameters, '坩埚抓取执行器')
+
+                pose = PoseStamped()
+                pose.header.stamp = self.get_clock().now().to_msg()
+                pose.header.frame_id = BASE_FRAME
+                pose.pose.position.x, pose.pose.position.y, pose.pose.position.z = map(
+                    float, object_xyz)
+                pose.pose.orientation.w = 1.0
+                for _ in range(4):
+                    self.crucible_pose_pub.publish(pose)
+                    time.sleep(0.08)
+
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    with self.lock:
+                        task_entry = self.crucible_task
+                        task_state = task_entry[1] if task_entry else None
+                    if (task_state and task_state.get('phase') == 'WAIT_POSES' and
+                            task_state.get('ready') and task_state.get('point')):
+                        received = np.asarray(task_state['point'].get('xyz', []), dtype=float)
+                        if received.shape == (3,) and np.allclose(
+                                received, object_xyz, atol=1e-4):
+                            break
+                    time.sleep(0.05)
+                else:
+                    raise Unavailable('坩埚抓取位姿未能送达执行器，请查看节点状态')
+
+                initial_pose, _ = self.current_flange_pose()
+                with self.lock:
+                    self.crucible_start_requested = True
+                    self.crucible_run = {
+                        'started': time.monotonic(),
+                        'initial_pose': initial_pose.copy(),
+                        'logged': False,
+                    }
+                response = self.wait(
+                    self.crucible_start.call_async(Trigger.Request()), 4)
+                if not response.success:
+                    with self.lock:
+                        self.crucible_start_requested = False
+                        self.crucible_run = None
+                    raise Unavailable(response.message)
+                self.add_log(
+                    f'坩埚 #{target_number} {"小" if size_name == "small" else "大"}型号任务已启动 · '
+                    f'候选方向 {len(grasp["yaw_angles_deg"])} 个 · '
+                    f'密集场景障碍物 {len(obstacles)} 个')
+                return {'message': response.message}
+            finally:
+                self.gripper_lock.release()
+        finally:
+            self.pickplace_lock.release()
+
+    def reset_crucible_grasp(self):
+        if not self.crucible_reset.service_is_ready():
+            raise Unavailable('坩埚抓取复位接口离线')
+        response = self.wait(self.crucible_reset.call_async(Trigger.Request()), 4)
+        if not response.success:
+            raise Unavailable(response.message)
+        with self.lock:
+            self.crucible_run = None
+            self.crucible_start_requested = False
+            self.crucible_scan = None
+        self.add_log(f'坩埚抓取任务已复位：{response.message}')
+        return {'message': response.message}
 
     def reset_cup_grasp(self, target='cup'):
         if target not in ('cup', 'chips'):
@@ -1055,6 +1477,8 @@ class Console(Node):
                 raise Unavailable('夹爪正在处理其他请求')
             try:
                 status = self.status()
+                if status['emergency_stop_latched']:
+                    raise Unavailable('全局急停尚未解除')
                 if status['task_active']:
                     raise Unavailable(f'{target_label}抓取任务已启动')
                 if status.get('target_motion_active'):
@@ -1957,37 +2381,64 @@ class Console(Node):
             self.target_motion_abort.set()
             self.target_motion_previews.clear()
             goal = self.active_arm_goal
-        if goal is not None:
-            goal.cancel_goal_async()
-        if not self.emergency_stop_client.service_is_ready():
-            self.add_log('全局急停失败：机械臂硬件适配器接口离线', 'ERROR')
-            raise Unavailable('机械臂硬件适配器急停接口离线')
-        response = self.wait(
-            self.emergency_stop_client.call_async(Trigger.Request()), 3)
-        if not response.success:
-            self.add_log(f'全局急停请求失败：{response.message}', 'ERROR')
-            raise Unavailable(response.message)
-        if self.cup_emergency_stop.service_is_ready():
-            cup_response = self.wait(
-                self.cup_emergency_stop.call_async(Trigger.Request()), 2)
-            if not cup_response.success:
-                self.add_log(f'抓杯任务取消未确认：{cup_response.message}', 'ERROR')
-        if self.chips_emergency_stop.service_is_ready():
-            chips_response = self.wait(
-                self.chips_emergency_stop.call_async(Trigger.Request()), 2)
-            if not chips_response.success:
-                self.add_log(f'薯片抓取任务取消未确认：{chips_response.message}', 'ERROR')
+        with self.emergency_stop_operation_lock:
+            if goal is not None:
+                goal.cancel_goal_async()
+            if not self.emergency_stop_client.service_is_ready():
+                self.add_log('全局急停失败：机械臂硬件适配器接口离线', 'ERROR')
+                raise Unavailable('机械臂硬件适配器急停接口离线')
+            response = self.wait(
+                self.emergency_stop_client.call_async(Trigger.Request()), 3)
+            if not response.success:
+                self.add_log(f'全局急停请求失败：{response.message}', 'ERROR')
+                raise Unavailable(response.message)
+            if self.cup_emergency_stop.service_is_ready():
+                cup_response = self.wait(
+                    self.cup_emergency_stop.call_async(Trigger.Request()), 2)
+                if not cup_response.success:
+                    self.add_log(f'抓杯任务取消未确认：{cup_response.message}', 'ERROR')
+            if self.chips_emergency_stop.service_is_ready():
+                chips_response = self.wait(
+                    self.chips_emergency_stop.call_async(Trigger.Request()), 2)
+                if not chips_response.success:
+                    self.add_log(f'薯片抓取任务取消未确认：{chips_response.message}', 'ERROR')
+            if self.crucible_emergency_stop.service_is_ready():
+                crucible_response = self.wait(
+                    self.crucible_emergency_stop.call_async(Trigger.Request()), 2)
+                if not crucible_response.success:
+                    self.add_log(f'坩埚抓取任务取消未确认：{crucible_response.message}', 'ERROR')
         self.add_log(f'全局急停已触发：{response.message}', 'ERROR')
         return {'ok': True, 'message': response.message}
 
+    def _clear_adapter_emergency_stop(self, timeout=15.0):
+        deadline = time.monotonic() + timeout
+        last_message = '机械臂硬件适配器急停复位接口离线'
+        while time.monotonic() < deadline:
+            if self.emergency_stop_reset_client.service_is_ready():
+                remaining = deadline - time.monotonic()
+                try:
+                    response = self.wait(
+                        self.emergency_stop_reset_client.call_async(Trigger.Request()),
+                        min(3.0, remaining))
+                except Exception as exc:
+                    last_message = str(exc)
+                else:
+                    if response.success:
+                        return response
+                    last_message = response.message
+                    if last_message != 'Robot trajectory cancellation is still in progress':
+                        raise Unavailable(last_message)
+            delay = min(0.25, max(0.0, deadline - time.monotonic()))
+            time.sleep(delay)
+        raise Unavailable(f'未能确认软件急停已解除：{last_message}')
+
     def reset_emergency_stop(self):
-        if not self.emergency_stop_reset_client.service_is_ready():
-            raise Unavailable('机械臂硬件适配器急停复位接口离线')
-        response = self.wait(
-            self.emergency_stop_reset_client.call_async(Trigger.Request()), 3)
-        if not response.success:
-            raise Unavailable(response.message)
-        self.emergency_stop_latched = False
+        with self.lock:
+            self.emergency_stop_latched = True
+        with self.emergency_stop_operation_lock:
+            response = self._clear_adapter_emergency_stop(timeout=15.0)
+            with self.lock:
+                self.emergency_stop_latched = False
         self.add_log('软件急停锁定已解除。抓取执行器如处于失败状态，需在对应任务页单独复位。',
                      'WARN')
         return {'ok': True, 'message': response.message}
@@ -2014,6 +2465,8 @@ class Console(Node):
         initial_text = '不可用'
         try:
             status = self.status()
+            if status['emergency_stop_latched']:
+                raise Unavailable('全局急停尚未解除')
             if (status['task_active'] or status['pickplace_active'] or
                     status.get('target_motion_active') or not status['gripper']):
                 raise Unavailable('夹爪服务不可用，或杯子任务节点正在运行')
@@ -2226,6 +2679,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.write_json(200, node.request_cup_scan(body.get('target', 'cup')))
             if path == '/api/cup-grasp/reset':
                 return self.write_json(200, node.reset_cup_grasp(body.get('target', 'cup')))
+            if path == '/api/crucible/scan':
+                return self.write_json(200, node.scan_crucibles())
+            if path == '/api/crucible/start':
+                return self.write_json(200, node.start_crucible_task(body))
+            if path == '/api/crucible/reset':
+                return self.write_json(200, node.reset_crucible_grasp())
             if path == '/api/pickplace/execute':
                 return self.write_json(200, node.execute_pickplace(body))
             if path == '/api/pickplace/estop':

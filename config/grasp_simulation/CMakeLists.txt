@@ -49,6 +49,7 @@ install(PROGRAMS
   DESTINATION lib/${PROJECT_NAME}
 )
 install(FILES ../../real/scripts/robotiq_wire.py DESTINATION lib/${PROJECT_NAME})
+install(FILES vision/object_geometry.py DESTINATION lib/${PROJECT_NAME})
 
 install(DIRECTORY config/ DESTINATION share/${PROJECT_NAME}/config)
 install(DIRECTORY launch/ DESTINATION share/${PROJECT_NAME}/launch)

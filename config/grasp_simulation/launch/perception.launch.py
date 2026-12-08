@@ -64,8 +64,10 @@ def generate_launch_description():
                 debug_save_every_n, value_type=int),
             'continuous_cup_detection': ParameterValue(
                 continuous_cup_detection, value_type=bool),
-            'cup_height': ParameterValue(cup_height, value_type=float),
-            'cup_radius': ParameterValue(cup_radius, value_type=float),
+            'chips_table_z_hint_m': ParameterValue(
+                LaunchConfiguration('chips_table_z_hint_m'), value_type=float),
+            'chips_thickness_m': ParameterValue(
+                LaunchConfiguration('chips_thickness_m'), value_type=float),
         }],
         output='screen',
     )
@@ -100,6 +102,8 @@ def generate_launch_description():
         DeclareLaunchArgument('continuous_cup_detection', default_value='true'),
         DeclareLaunchArgument('cup_height', default_value='0.0566667'),
         DeclareLaunchArgument('cup_radius', default_value='0.0266667'),
+        DeclareLaunchArgument('chips_table_z_hint_m', default_value='-0.030'),
+        DeclareLaunchArgument('chips_thickness_m', default_value='0.025'),
         vggt_server,
         gsam_server,
         vision_bridge,

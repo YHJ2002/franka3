@@ -37,6 +37,7 @@ class RealHardwareAdapter(Node):
         self.declare_parameter('gripper_state_timeout', 3.0)
         self.declare_parameter('gripper_state_max_age', 0.5)
         self.declare_parameter('gripper_action_timeout', 8.0)
+        self.declare_parameter('gripper_contact_feedback_grace_seconds', 0.5)
         self.declare_parameter('minimum_trajectory_duration', 0.05)
 
         callback_group = ReentrantCallbackGroup()
@@ -58,8 +59,11 @@ class RealHardwareAdapter(Node):
         self.gripper_action_lock = threading.Lock()
         self.gripper_stop_event = threading.Event()
         self.emergency_stop_latched = threading.Event()
+        self.emergency_stop_latched.clear()
         self.cancel_all_pending = False
         self.latest_gripper_state = None
+        self.gripper_contact_started_at = None
+        self.gripper_contact_seen = False
         self.arm_server = ActionServer(
             self, FollowJointTrajectory, '/robot/execute_trajectory',
             execute_callback=self._execute_arm,
@@ -97,7 +101,7 @@ class RealHardwareAdapter(Node):
         self._downstream_goals = {}
         self.get_logger().warning(
             f"Real robot action adapter ready; enable_motion="
-            f"{self.get_parameter('enable_motion').value}")
+            f"{self.get_parameter('enable_motion').value}; software_estop=clear")
 
     def _arm_goal_callback(self, _goal_request):
         if self.emergency_stop_latched.is_set():
@@ -208,6 +212,10 @@ class RealHardwareAdapter(Node):
             self.get_logger().error(f'Controller cancel-all failed: {error}')
 
     def _reset_emergency_stop(self, _request, response):
+        if not self.emergency_stop_latched.is_set():
+            response.success = True
+            response.message = 'Software emergency stop latch is already clear'
+            return response
         if self.cancel_all_pending or self._downstream_goals:
             response.success = False
             response.message = 'Robot trajectory cancellation is still in progress'
@@ -228,11 +236,21 @@ class RealHardwareAdapter(Node):
                     break
                 try:
                     state = robotiq_wire.unpack_state(raw)
+                    is_grasped = bool(state.is_grasped)
+                    state_timestamp = float(state.time.toSec)
                     self.latest_gripper_state = {
                         'width': float(state.width),
-                        'is_grasped': bool(state.is_grasped),
+                        'is_grasped': is_grasped,
+                        'state_timestamp': state_timestamp,
                     }
                     self.latest_gripper_state_at = time.monotonic()
+                    if (is_grasped and self.gripper_contact_started_at is not None and
+                            state_timestamp >= self.gripper_contact_started_at and
+                            not self.gripper_contact_seen):
+                        self.gripper_contact_seen = True
+                        self.get_logger().info(
+                            'Robotiq closing-contact feedback received at '
+                            f'{float(state.width) * 1000:.1f} mm')
                 except Exception as error:
                     self.get_logger().warning(f'Ignoring invalid Robotiq state message: {error}')
             if self.latest_gripper_state is None:
@@ -251,6 +269,10 @@ class RealHardwareAdapter(Node):
                 return state
             time.sleep(0.05)
         return None
+
+    def _closing_contact_seen(self):
+        with self.gripper_state_lock:
+            return self.gripper_contact_seen
 
     def _send_robotiq_move(self, width, speed):
         command = robotiq_wire.FrankaGripperMoveMessage()
@@ -395,7 +417,11 @@ class RealHardwareAdapter(Node):
             state = before
             previous_width = before['width']
             stable_width_samples = 0
+            contact_stop_since = None
             if close:
+                with self.gripper_state_lock:
+                    self.gripper_contact_seen = False
+                    self.gripper_contact_started_at = time.time()
                 self._send_robotiq_grasp(effort)
             else:
                 self._send_robotiq_move(
@@ -420,17 +446,29 @@ class RealHardwareAdapter(Node):
                     goal_handle.abort()
                     return result
                 state = fresh_state
+                contact_seen = close and self._closing_contact_seen()
                 if abs(state['width'] - previous_width) <= 0.0005:
                     stable_width_samples += 1
                 else:
                     stable_width_samples = 0
                 previous_width = state['width']
                 result.position = state['width']
-                result.effort = effort if close and state['is_grasped'] else 0.0
-                result.stalled = close and (
-                    state['is_grasped'] or
-                    (abs(state['width'] - before['width']) > 0.002 and
-                     stable_width_samples >= 4))
+                # GripperCommand has no gOBJ field, so nonzero effort signals
+                # that the bridge observed closing contact. It is not measured force.
+                result.effort = effort if contact_seen else 0.0
+                stable_stop = (
+                    close and abs(state['width'] - before['width']) > 0.002 and
+                    stable_width_samples >= 4)
+                if stable_stop and not contact_seen:
+                    if contact_stop_since is None:
+                        contact_stop_since = time.monotonic()
+                    grace = float(self.get_parameter(
+                        'gripper_contact_feedback_grace_seconds').value)
+                    contact_wait_expired = time.monotonic() - contact_stop_since >= grace
+                else:
+                    contact_stop_since = None
+                    contact_wait_expired = False
+                result.stalled = close and (contact_seen or contact_wait_expired)
                 result.reached_goal = (
                     not close and abs(state['width'] - width) <= 0.002)
                 if result.reached_goal or result.stalled:
@@ -451,6 +489,9 @@ class RealHardwareAdapter(Node):
             else:
                 goal_handle.abort()
         finally:
+            with self.gripper_state_lock:
+                self.gripper_contact_started_at = None
+                self.gripper_contact_seen = False
             self.gripper_action_lock.release()
         return result
 

@@ -157,6 +157,7 @@ class ObjectConfig:
     edge_margin: float = 0.0              # 拒绝贴近图像边缘、可能被截断的检测框
     color_hsv: Optional[tuple] = None     # ((H,S,V)下限, (H,S,V)上限)：只用 mask 内该颜色的像素算抓取点
     min_color_ratio: float = 0.0          # mask 内该颜色像素占比低于此值则丢弃（排除其它颜色的同类物体）
+    label_aliases: tuple[str, ...] = ()   # GroundingDINO 可能返回的短类别标签
 
 OBJECT_CONFIGS: dict[str, ObjectConfig] = {
     "glass beaker": ObjectConfig(
@@ -175,11 +176,19 @@ OBJECT_CONFIGS: dict[str, ObjectConfig] = {
         edge_margin     = 0.03,
     ),
     "chips": ObjectConfig(
-        text_prompt     = "bag of potato chips.",
+        text_prompt     = "bag of potato chips",
         box_threshold   = 0.25,
         text_threshold  = 0.20,
         grasp_top_ratio = 1.0,
-        instances       = 1,
+        instances       = 2,
+        label_aliases   = ("bag", "potato chips"),
+    ),
+    "crucible": ObjectConfig(
+        text_prompt     = "white ceramic crucible",
+        box_threshold   = 0.5,
+        text_threshold  = 0.5,
+        grasp_top_ratio = 1.0,
+        #instances       = 8,
     ),
     "blue cup": ObjectConfig(
         text_prompt     = "blue cup.",
@@ -264,6 +273,8 @@ def match_config(label: str, target_configs: dict) -> tuple[str, Optional[Object
         # GDino 对重复提示会返回 "blue bottle cap blue bottle cap" 这类拼接标签；按提示词匹配（同提示的多个配置不要同时请求）
         if name in label_lower or label_lower in name or prompt in label_lower:
             return name, cfg
+        if any(alias.lower() in label_lower for alias in cfg.label_aliases):
+            return name, cfg
     return label_lower, None
 
 
@@ -339,9 +350,11 @@ def grasp_point_top_centroid(mask: np.ndarray, depth: np.ndarray,
         return None, None, None
 
     pts_cam = []
+    valid_xs = []
+    valid_ys = []
     for px, py in zip(top_xs, top_ys):
         d = depth[py, px]
-        if d == 0:
+        if not np.isfinite(d) or d <= 0:
             continue
         d_mm = float(d) * 0.1
         pts_cam.append([
@@ -349,14 +362,59 @@ def grasp_point_top_centroid(mask: np.ndarray, depth: np.ndarray,
             (float(py) - cy) * d_mm / fy,
             d_mm,
         ])
+        valid_xs.append(px)
+        valid_ys.append(py)
 
     if len(pts_cam) == 0:
         return None, None, None
 
     cam_xyz = np.array(pts_cam).mean(axis=0)
-    u = int(top_xs.mean())
-    v = int(top_ys.mean())
+    u = int(round(np.mean(valid_xs)))
+    v = int(round(np.mean(valid_ys)))
     return cam_xyz, u, v
+
+
+def undistorted_normalized_pixel(u, v, camera_matrix, distortion, distortion_model):
+    pixel = np.array([[[float(u), float(v)]]], dtype=np.float64)
+    if distortion_model == 'equidistant':
+        coefficients = np.asarray(distortion, dtype=np.float64).reshape(-1)[:4]
+        if coefficients.size != 4:
+            coefficients = np.zeros(4, dtype=np.float64)
+        return cv2.fisheye.undistortPoints(
+            pixel, camera_matrix, coefficients).reshape(2)
+    return cv2.undistortPoints(pixel, camera_matrix, distortion).reshape(2)
+
+
+def ray_intersection_with_base_z(u, v, intrinsics, cam_cal, T_cam2base,
+                                 target_z_mm, distortion_model='plumb_bob'):
+    """Intersect a segmented image point's camera ray with a base-frame Z plane."""
+    if cam_cal is not None:
+        camera_matrix, distortion = cam_cal
+        normalized = undistorted_normalized_pixel(
+            u, v, camera_matrix, distortion, distortion_model)
+    else:
+        fx, fy, cx, cy = intrinsics
+        normalized = np.array([(float(u) - cx) / fx, (float(v) - cy) / fy])
+
+    ray_base = T_cam2base[:3, :3] @ np.array([normalized[0], normalized[1], 1.0])
+    camera_origin = T_cam2base[:3, 3]
+    if abs(ray_base[2]) < 1e-8:
+        raise ValueError('Camera ray is parallel to the configured chips center plane')
+    distance = (float(target_z_mm) - camera_origin[2]) / ray_base[2]
+    if not np.isfinite(distance) or distance <= 0.0:
+        raise ValueError('Configured chips center plane is behind the camera')
+    return camera_origin + distance * ray_base
+
+
+def largest_mask_component(mask):
+    """Discard detached SAM fragments before estimating the flexible package center."""
+    binary = np.asarray(mask, dtype=np.uint8)
+    component_count, labels, stats, _ = cv2.connectedComponentsWithStats(
+        binary, connectivity=8)
+    if component_count <= 1:
+        return binary.astype(bool)
+    largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    return labels == largest
 
 
 def grasp_point_top_face(mask: np.ndarray, depth: np.ndarray, K: np.ndarray, dist: np.ndarray,
@@ -443,22 +501,12 @@ def grasp_point_dropper_bulb(mask: np.ndarray, depth: np.ndarray,
 
 # ── 检测推理 ──────────────────────────────────────────────────────────────────
 
-def load_intrinsics(camera: str):
-    """相机内参 (K, dist)。优先用棋盘格标定 npz；无则 None（调用方用请求内参）。
-    文件名: handeye/intrinsics_{camera}_*.npz"""
-    files = sorted(HANDEYE_DIR.glob(f"intrinsics_{camera}_*.npz"))
-    if not files:
-        return None
-    d = np.load(str(files[-1]))
-    print(f"[INFO] 相机内参已加载: {camera} <- {files[-1].name}  fx={d['K'][0, 0]:.1f}")
-    return d["K"], d["dist"]
-
-
-def locate_text(bgr, phrase, gdino):
+def locate_text(bgr, phrase, gdino, box_threshold=0.30, text_threshold=0.25,
+                predictor=None):
     """Find image boxes for a text prompt independently of the grasp registry."""
     boxes, scores, labels = predict(
         model=gdino, image=Model.preprocess_image(bgr), caption=phrase,
-        box_threshold=0.30, text_threshold=0.25, device=DEVICE,
+        box_threshold=box_threshold, text_threshold=text_threshold, device=DEVICE,
     )
     if not len(boxes):
         return []
@@ -466,9 +514,21 @@ def locate_text(bgr, phrase, gdino):
     xyxy = box_convert(boxes * torch.tensor([w, h, w, h]), 'cxcywh', 'xyxy')
     xyxy[:, ::2].clamp_(0, w - 1)
     xyxy[:, 1::2].clamp_(0, h - 1)
-    return [{'label': labels[i].strip() or phrase, 'box': xyxy[i].tolist()}
-            for i in tv_nms(xyxy, scores, iou_threshold=0.5).tolist()
-            if xyxy[i, 2] > xyxy[i, 0] and xyxy[i, 3] > xyxy[i, 1]]
+    detections = [{'label': labels[i].strip() or phrase, 'box': xyxy[i].tolist()}
+                  for i in tv_nms(xyxy, scores, iou_threshold=0.5).tolist()
+                  if xyxy[i, 2] > xyxy[i, 0] and xyxy[i, 3] > xyxy[i, 1]]
+    if not detections or predictor is None:
+        return detections
+    with torch.autocast(device_type=DEVICE, dtype=torch.bfloat16):
+        predictor.set_image(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+        masks, _, _ = predictor.predict(
+            box=np.array([item['box'] for item in detections]), multimask_output=False)
+    for item, mask in zip(detections, masks.reshape(-1, h, w)):
+        mask = largest_mask_component(mask) if mask.any() else mask
+        ok, png = cv2.imencode('.png', mask.astype(np.uint8) * 255)
+        if ok:
+            item['mask'] = base64.b64encode(png.tobytes()).decode('ascii')
+    return detections
 
 
 def detect(bgr: np.ndarray, depth: np.ndarray,
@@ -478,7 +538,9 @@ def detect(bgr: np.ndarray, depth: np.ndarray,
            targets: list,
            save_stem: Path = None,
            return_masks: bool = False,
-           cam_cal=None) -> list:
+           cam_cal=None,
+           distortion_model='plumb_bob',
+           chips_center_z_m: float = -0.030) -> list:
     """
     对一帧彩色图做检测+分割，返回 [["物品名", x_mm, y_mm, z_mm], ...] (世界坐标)。
 
@@ -605,11 +667,23 @@ def detect(bgr: np.ndarray, depth: np.ndarray,
     grasp_points = []   # [(u, v)] 用于可视化
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
 
-    for label, mask in zip(labels, masks):
+    for label, mask, detection_box in zip(labels, masks, input_boxes):
         obj_name, cfg = match_config(label, target_configs)
         if cfg is None:
             print(f"  [SKIP] GDino 返回 '{label}'，不在本次目标列表中")
             continue
+
+        x0, y0, x1, y1 = np.rint(detection_box).astype(int)
+        x0, x1 = np.clip([x0, x1], 0, bgr.shape[1])
+        y0, y1 = np.clip([y0, y1], 0, bgr.shape[0])
+        if x1 <= x0 or y1 <= y0:
+            continue
+        box_mask = np.zeros(mask.shape, dtype=bool)
+        box_mask[y0:y1, x0:x1] = True
+        mask = np.asarray(mask, dtype=bool) & box_mask
+
+        if obj_name == 'chips':
+            mask = largest_mask_component(mask)
 
         # 颜色过滤：只保留 mask 内指定颜色的像素
         if cfg.color_hsv is not None:
@@ -622,7 +696,18 @@ def detect(bgr: np.ndarray, depth: np.ndarray,
             mask = mask_bool & color
 
         top_face = cfg.grasp_strategy == "top_face"
-        if top_face:
+        if obj_name == 'chips':
+            mask_y, mask_x = np.where(mask)
+            if len(mask_x) < 30:
+                cam_xyz, u, v = None, None, None
+            else:
+                # Chips center height is specified in the base frame. Its XY
+                # coordinate comes from the segmented silhouette centroid, so
+                # missing or reflective bag depth cannot move the point.
+                cam_xyz = np.zeros(3, dtype=np.float64)
+                u = int(round(float(mask_x.mean())))
+                v = int(round(float(mask_y.mean())))
+        elif top_face:
             if cam_cal is not None:
                 K_, dist_ = cam_cal
             else:
@@ -645,13 +730,22 @@ def detect(bgr: np.ndarray, depth: np.ndarray,
             print(f"  [WARN] {obj_name} 无有效抓取点（深度缺失或 mask 分析失败），跳过")
             continue
 
-        if cam_cal is not None and not top_face:
+        if cam_cal is not None and not top_face and obj_name != 'chips':
             # 用标定内参（含畸变）重新反投影：像素 (u, v) + 深度 Z
             xn, yn = cv2.undistortPoints(np.array([[[float(u), float(v)]]]), cam_cal[0], cam_cal[1]).ravel()
             cam_xyz = np.array([xn * cam_xyz[2], yn * cam_xyz[2], cam_xyz[2]])
-        P_cam     = np.append(cam_xyz, 1.0)
+        T_cam2base = T_gripper2base @ T_cam2gripper
+        if obj_name == 'chips':
+            target_base_xyz = ray_intersection_with_base_z(
+                u, v, intrinsics, cam_cal, T_cam2base,
+                float(chips_center_z_m) * 1000.0, distortion_model)
+            P_base = np.append(target_base_xyz, 1.0)
+            P_cam = np.linalg.inv(T_cam2base) @ P_base
+        else:
+            P_cam = np.append(cam_xyz, 1.0)
+            P_gripper = T_cam2gripper @ P_cam
+            P_base = T_gripper2base @ P_gripper
         P_gripper = T_cam2gripper @ P_cam
-        P_base    = T_gripper2base @ P_gripper
         x, y, z   = P_base[:3]
 
         results.append([obj_name, round(float(x), 2), round(float(y), 2), round(float(z), 2)])
@@ -660,7 +754,7 @@ def detect(bgr: np.ndarray, depth: np.ndarray,
             results[-1].append(base64.b64encode(png.tobytes()).decode("ascii"))
         grasp_points.append((u, v))
         print(f"  [检测] {obj_name}  像素({u},{v})")
-        print(f"    P_cam     = ({cam_xyz[0]:.1f}, {cam_xyz[1]:.1f}, {cam_xyz[2]:.1f}) mm")
+        print(f"    P_cam     = ({P_cam[0]:.1f}, {P_cam[1]:.1f}, {P_cam[2]:.1f}) mm")
         print(f"    P_gripper = ({P_gripper[0]:.1f}, {P_gripper[1]:.1f}, {P_gripper[2]:.1f}) mm")
         print(f"    P_base    = ({x:.1f}, {y:.1f}, {z:.1f}) mm")
 
@@ -699,10 +793,12 @@ def detect(bgr: np.ndarray, depth: np.ndarray,
 
 def main():
     predictor, gdino = build_models()
+    chips_center_z_m = float(os.environ.get('FRANKA3_CHIPS_CENTER_Z_M', '-0.030'))
+    if not np.isfinite(chips_center_z_m):
+        raise ValueError('FRANKA3_CHIPS_CENTER_Z_M must be finite')
 
-    handeye, cam_cal = {}, {}
+    handeye = {}
     for camera in ("fixed", "wrist"):
-        cam_cal[camera] = load_intrinsics(camera)
         try:
             handeye[camera] = load_handeye(camera)
             kind = "T_cam2base" if camera == "fixed" else "T_cam2flange"
@@ -726,15 +822,34 @@ def main():
                 phrase = req.get("phrase")
                 if not isinstance(phrase, str) or not 0 < len(phrase.strip()) <= 200:
                     raise ValueError("请输入 1–200 字符的目标描述")
+                box_threshold = float(req.get("box_threshold", 0.30))
+                text_threshold = float(req.get("text_threshold", 0.25))
+                if (not np.isfinite([box_threshold, text_threshold]).all() or
+                        not 0.0 <= box_threshold <= 1.0 or
+                        not 0.0 <= text_threshold <= 1.0):
+                    raise ValueError("文本定位阈值必须在 0 到 1 之间")
                 color_bytes = base64.b64decode(req["color"], validate=True)
                 bgr = cv2.imdecode(np.frombuffer(color_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
                 if bgr is None:
                     raise ValueError("彩色图无法解码")
-                socket.send_json({"status": "OK", "detections": locate_text(bgr, phrase, gdino)})
+                socket.send_json({"status": "OK", "detections": locate_text(
+                    bgr, phrase, gdino, box_threshold, text_threshold,
+                    predictor if req.get("return_masks") else None)})
                 continue
 
             camera      = req.get("camera", req.get("hand", "fixed"))
             intrinsics  = req["intrinsics"]
+            fx, fy, cx, cy = map(float, intrinsics)
+            request_k = np.array([[fx, 0.0, cx],
+                                  [0.0, fy, cy],
+                                  [0.0, 0.0, 1.0]], dtype=np.float64)
+            request_distortion = np.asarray(req.get("distortion", []), dtype=np.float64)
+            if not np.isfinite(request_k).all() or min(fx, fy) <= 0.0:
+                raise ValueError("相机请求内参无效")
+            if request_distortion.size and not np.isfinite(request_distortion).all():
+                raise ValueError("相机请求畸变参数无效")
+            request_cam_cal = (request_k, request_distortion)
+            request_distortion_model = req.get('distortion_model', 'plumb_bob')
             targets     = req.get("targets", ["glass beaker"])
 
             if "color" in req:
@@ -796,7 +911,9 @@ def main():
                             targets=targets,
                             save_stem=save_stem,
                             return_masks=bool(req.get("return_masks", False)),
-                            cam_cal=cam_cal.get(camera))
+                            cam_cal=request_cam_cal,
+                            distortion_model=request_distortion_model,
+                            chips_center_z_m=chips_center_z_m)
 
             if req.get("response_format") == "ros":
                 depth_mm = np.where(

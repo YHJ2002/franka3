@@ -30,6 +30,7 @@ def generate_launch_description():
         DeclareLaunchArgument('cup_radius', default_value='0.0266667'),
         DeclareLaunchArgument('grasp_width', default_value='0.067'),
         DeclareLaunchArgument('gripper_open_width', default_value='0.085'),
+        DeclareLaunchArgument('gripper_max_effort', default_value='20.0'),
         DeclareLaunchArgument('node_name', default_value='cup_grasp_executor'),
         DeclareLaunchArgument('object_name', default_value='cup'),
         DeclareLaunchArgument('collision_shape', default_value='cylinder'),
@@ -37,6 +38,21 @@ def generate_launch_description():
         DeclareLaunchArgument('object_width', default_value='0.0'),
         DeclareLaunchArgument('collision_object_id', default_value='plastic_cup'),
         DeclareLaunchArgument('table_collision_id', default_value='work_table_top'),
+        DeclareLaunchArgument('require_object_contact_feedback', default_value='false'),
+        DeclareLaunchArgument('object_contact_min_width', default_value='0.0'),
+        DeclareLaunchArgument('object_contact_max_width', default_value='0.0'),
+        DeclareLaunchArgument('gripper_close_mode', default_value='position'),
+        DeclareLaunchArgument('grasp_direction_yaws_deg', default_value='0,90,180,270'),
+        DeclareLaunchArgument('scene_obstacles_json', default_value='[]'),
+        DeclareLaunchArgument('full_cartesian_grasp_evaluation', default_value='false'),
+        DeclareLaunchArgument('collision_check_descent_only', default_value='false'),
+        DeclareLaunchArgument('gripper_collision_boxes_json', default_value='[]'),
+        DeclareLaunchArgument('minimum_grasp_clearance_m', default_value='0.010'),
+        DeclareLaunchArgument('scene_obstacle_margin_m', default_value='0.008'),
+        DeclareLaunchArgument('cartesian_path_max_step_m', default_value='0.005'),
+        DeclareLaunchArgument('cartesian_revolute_jump_threshold_rad', default_value='0.5'),
+        DeclareLaunchArgument('pregrasp_joint_tolerance_rad', default_value='0.02'),
+        DeclareLaunchArgument('validated_path_start_tolerance_rad', default_value='0.02'),
         DeclareLaunchArgument('object_pose_topic', default_value='/perception/cup_pose'),
         DeclareLaunchArgument('pregrasp_topic', default_value='/grasp/pregrasp_pose'),
         DeclareLaunchArgument('grasp_topic', default_value='/grasp/grasp_pose'),
@@ -81,7 +97,38 @@ def generate_launch_description():
                     LaunchConfiguration('object_width'), value_type=float),
                 'collision_object_id': LaunchConfiguration('collision_object_id'),
                 'table_collision_id': LaunchConfiguration('table_collision_id'),
+                'require_object_contact_feedback': ParameterValue(
+                    LaunchConfiguration('require_object_contact_feedback'), value_type=bool),
+                'object_contact_min_width': ParameterValue(
+                    LaunchConfiguration('object_contact_min_width'), value_type=float),
+                'object_contact_max_width': ParameterValue(
+                    LaunchConfiguration('object_contact_max_width'), value_type=float),
+                'gripper_close_mode': LaunchConfiguration('gripper_close_mode'),
+                'grasp_direction_yaws_deg': LaunchConfiguration('grasp_direction_yaws_deg'),
+                'scene_obstacles_json': ParameterValue(
+                    LaunchConfiguration('scene_obstacles_json'), value_type=str),
+                'full_cartesian_grasp_evaluation': ParameterValue(
+                    LaunchConfiguration('full_cartesian_grasp_evaluation'), value_type=bool),
+                'collision_check_descent_only': ParameterValue(
+                    LaunchConfiguration('collision_check_descent_only'), value_type=bool),
+                'gripper_collision_boxes_json': ParameterValue(
+                    LaunchConfiguration('gripper_collision_boxes_json'), value_type=str),
+                'minimum_grasp_clearance_m': ParameterValue(
+                    LaunchConfiguration('minimum_grasp_clearance_m'), value_type=float),
+                'scene_obstacle_margin_m': ParameterValue(
+                    LaunchConfiguration('scene_obstacle_margin_m'), value_type=float),
+                'cartesian_path_max_step_m': ParameterValue(
+                    LaunchConfiguration('cartesian_path_max_step_m'), value_type=float),
+                'cartesian_revolute_jump_threshold_rad': ParameterValue(
+                    LaunchConfiguration('cartesian_revolute_jump_threshold_rad'),
+                    value_type=float),
+                'pregrasp_joint_tolerance_rad': ParameterValue(
+                    LaunchConfiguration('pregrasp_joint_tolerance_rad'), value_type=float),
+                'validated_path_start_tolerance_rad': ParameterValue(
+                    LaunchConfiguration('validated_path_start_tolerance_rad'), value_type=float),
                 'grasp_width': ParameterValue(LaunchConfiguration('grasp_width'), value_type=float),
+                'gripper_max_effort': ParameterValue(
+                    LaunchConfiguration('gripper_max_effort'), value_type=float),
                 'gripper_open_width': ParameterValue(
                     LaunchConfiguration('gripper_open_width'), value_type=float),
             }],

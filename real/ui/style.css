@@ -82,6 +82,10 @@ h2 { font-size: .95rem; font-weight: 700; margin-bottom: 12px; }
 .message.error { color: var(--warn); }
 .metadata.error { color: var(--warn); }
 .button-row { display: flex; gap: 8px; flex-wrap: wrap; }
+#crucible-start { flex: 1 0 100%; min-height: 50px; font-size: 1rem; font-weight: 650; }
+#cup-grasp-form .button-row { gap: 11px; }
+#cup-grasp-form button { min-height: 50px; padding: 12px 16px; font-size: .98rem; font-weight: 600; }
+#cup-grasp-form #cup-scan, #cup-grasp-form #cup-grasp-start { flex: 1 0 100%; }
 button, .download { border: 1px solid var(--line); background: var(--panel); padding: 7px 11px; border-radius: 7px; color: var(--ink); text-decoration: none; font-size: .84rem; }
 button:hover:not(:disabled), .download:hover { border-color: var(--accent); color: var(--accent); }
 button.primary { background: var(--accent); border-color: var(--accent); color: white; }

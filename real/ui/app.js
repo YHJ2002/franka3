@@ -24,17 +24,26 @@ const operations = {
   place: {label: '仅放置', points: ['b']},
   both: {label: '抓取并放置', points: ['a', 'b']},
 };
+const crucibleOperations = {
+  pick: {label: '仅抓取并抬升', points: ['a']},
+  return: {label: '抓取并恢复初始关节姿态', points: ['a']},
+  place: {label: '抓取、放置并恢复初始姿态', points: ['a', 'b']},
+};
 const pointLabels = {a: '抓取点 A', b: '放置中心 B'};
 const cupPlacementDefaults = {x: 514, y: -111, z: 100};
 const tasks = Object.fromEntries(
   ['live', 'motion', 'detect', 'crucible', 'deformable', 'cup'].map(name => [
     name, { mode: 'a', camera: 'fixed', a: null, b: null, drafts: {}, frame: null, detection: null, pickSequence: 0,
-      operation: 'both', textResult: null, locateSequence: 0, textSource: 'rs',
+      operation: name === 'crucible' ? 'return' : 'both', size: 'small',
+      textResult: null, locateSequence: 0, textSource: 'rs',
       phrase: name === 'crucible' ? 'ceramic crucible' : name === 'live' ? 'the object on the table' : '' },
   ])
 );
 let page = null;
 let status = {};
+function emergencyStopBlocksMotion() {
+  return Boolean(status.emergency_stop_latched);
+}
 let viewVersion = 0;
 let displayedFrame = null;
 let loadingFrame = null;
@@ -63,6 +72,7 @@ let targetMotionRevision = 0;
 let targetMotionPending = false;
 let cupGraspPending = false;
 let cupScanPending = false;
+let crucibleScanPending = false;
 const cupPhases = {
   WAIT_POSES: '待触发', SCENE: '准备 MoveIt 场景', PREGRASP: '移动到预抓取位姿',
   GENERATE_GRASPS: '生成并筛选抓取位姿',
@@ -363,6 +373,7 @@ function bindPointFields(mode) {
       task[mode] = xyz.every(Number.isFinite) ? {frame: baseFrame, xyz} : null;
       updatePointSource(mode);
       if ($('target-' + mode)) $('target-' + mode).value = '';
+      if (page === 'crucible') renderCruciblePage();
       clearPointPreview();
       overlay();
       message('');
@@ -434,7 +445,7 @@ function renderStatus() {
       '等待关节状态';
     for (const button of $('hand-controls').querySelectorAll('button')) {
       const exactWidthAction = ['move-hand-width', 'close-hand'].includes(button.id);
-      button.disabled = Boolean(status.emergency_stop_latched) || gripperPending || !status.gripper || status.pickplace_active || status.task_active || status.target_motion_active ||
+      button.disabled = emergencyStopBlocksMotion() || gripperPending || !status.gripper || status.pickplace_active || status.task_active || status.target_motion_active ||
         (exactWidthAction && !status.gripper_move);
     }
   }
@@ -457,14 +468,14 @@ function renderCupGrasp() {
   if (detectionTitle) detectionTitle.textContent = `${targetLabel}检测位姿`;
   start.textContent = target === 'chips' ? '抓取薯片' : '抓取杯子';
   $('cup-pose-generation-hint').textContent = target === 'chips' ?
-    '薯片使用独立的长方体碰撞模型、中心高度和抓取位姿规则。' :
+    '用掩码点云计算薯片袋中心和长轴，夹爪沿短轴闭合。' :
     '预抓取、抬升距离和杯子开口由抓取位姿层计算。杯子默认开口 67 mm。';
   if ($('cup-geometry-summary')) {
     if (target === 'chips' && status.chips_defaults) {
       const profile = status.chips_defaults;
       $('cup-geometry-summary').textContent =
         `包装 ${profile.length_mm} × ${profile.width_mm} × ${profile.thickness_mm} mm · ` +
-        `中心 Z ${profile.center_z_mm} mm · 开口 ${profile.gripper_width_mm} mm`;
+        `开口 ${profile.gripper_width_mm} mm`;
     } else if (status.cup_defaults) {
       $('cup-geometry-summary').textContent =
         `杯高 ${status.cup_defaults.height_mm.toFixed(2)} mm · 杯口直径 ${status.cup_defaults.diameter_mm.toFixed(1)} mm`;
@@ -477,15 +488,8 @@ function renderCupGrasp() {
   if (scanButton) {
     scanButton.textContent = `刷新并识别${targetLabel}`;
     const detectorReady = target !== 'chips' || status.chips_scan_ready;
-    scanButton.disabled = !detectorReady || status.emergency_stop_latched || cupScanPending || !status.camera || status.task_active ||
+    scanButton.disabled = !detectorReady || emergencyStopBlocksMotion() || cupScanPending || !status.camera || status.task_active ||
       status.pickplace_active || Boolean(scan && ['queued', 'processing'].includes(scan.state));
-  }
-  const resetButton = $('cup-reset');
-  if (resetButton) {
-    resetButton.textContent = target === 'chips' ? '复位薯片抓取任务' : '复位抓杯任务';
-    const resetReady = target === 'chips' ? status.chips_reset_ready : status.cup_reset_ready;
-    resetButton.disabled = !resetReady || status.task_active ||
-      !task || !['WAIT_POSES', 'DONE', 'FAILED'].includes(task.phase);
   }
   $('cup-grasp-phase').textContent = task ? (task.ready ? '等待确认抓取' :
     cupPhases[task.phase]) : `等待${targetLabel}抓取执行器上线`;
@@ -503,9 +507,10 @@ function renderCupGrasp() {
     detail || '',
     target === 'cup' ? '杯子抓取使用预设 67 mm 开口。' : '薯片抓取使用独立的 63 mm 开口和位姿规则。',
   ].filter(Boolean).join(' ');
-  coordinates($('cup-grasp-point'), task && task.point ? task.point : null,
+  const detectedPoint = tasks.cup.detection && tasks.cup.detection.point;
+  coordinates($('cup-grasp-point'), task && task.point ? task.point : detectedPoint,
               `等待${targetLabel}位姿`);
-  start.disabled = status.emergency_stop_latched || cupGraspPending || !cupPoseInputValues() || !task || !task.ready || !status.arm ||
+  start.disabled = emergencyStopBlocksMotion() || cupGraspPending || !cupPoseInputValues() || !task || !task.ready || !status.arm ||
     status.task_active || status.pickplace_active;
 }
 
@@ -549,30 +554,6 @@ async function startCupGrasp(event) {
     if (version === viewVersion) message(error.message, true);
   } finally {
     cupGraspPending = false;
-    renderCupGrasp();
-  }
-}
-
-async function resetCupGrasp() {
-  const button = $('cup-reset');
-  if (!button || button.disabled) return;
-  button.disabled = true;
-  try {
-    const target = $('cup-target').value;
-    const result = await request('/api/cup-grasp/reset', {target});
-    tasks.cup.a = null;
-    tasks.cup.detection = null;
-    for (const axis of ['x', 'y', 'z']) {
-      $(`cup-place-${axis}`).value = cupPlacementDefaults[axis];
-    }
-    if (result.request_id != null) {
-      await readDetection(result.request_id);
-    } else {
-      message(result.scan_error || '任务已复位，但未能自动识别目标', true);
-    }
-  } catch (error) {
-    message(error.message, true);
-  } finally {
     renderCupGrasp();
   }
 }
@@ -647,10 +628,10 @@ function updatePickPlaceActions() {
     } else if (!values) readiness.textContent = '填写 A/B 坐标和三个绝对 Z 高度后生成规划。';
     else readiness.textContent = '规划仅生成轨迹，不会移动机械臂。';
   }
-  $('pickplace-plan').disabled = status.emergency_stop_latched || pickplacePending || !values || !status.arm || !status.moveit ||
+  $('pickplace-plan').disabled = emergencyStopBlocksMotion() || pickplacePending || !values || !status.arm || !status.moveit ||
     !status.gripper || !status.gripper_move || status.task_active || status.pickplace_active;
   $('pickplace-execute').disabled = pickplacePending || !pickplacePreview ||
-    !status.arm || !status.moveit || status.pickplace_active || status.task_active || status.emergency_stop_latched;
+    !status.arm || !status.moveit || status.pickplace_active || status.task_active || emergencyStopBlocksMotion();
   $('pickplace-estop').disabled = !status.pickplace_active && !pickplaceExecuting;
 }
 
@@ -951,7 +932,6 @@ function mount() {
         </section>
         <div class="button-row">
           <button type="submit" id="cup-grasp-start" class="primary" disabled>抓取杯子</button>
-          <button type="button" id="cup-reset" disabled>复位抓杯任务</button>
         </div>
       </form>`;
     $('cup-grasp-form').onsubmit = startCupGrasp;
@@ -965,10 +945,102 @@ function mount() {
       renderCupGrasp();
       refreshFrame();
     });
-    $('cup-scan').onclick = readDetection;
-    $('cup-reset').onclick = resetCupGrasp;
+    $('cup-scan').onclick = () => readDetection();
     clearInterval(visionStatusTimer);
     visionStatusTimer = null;
+    renderStatus();
+    refreshFrame();
+    return;
+  }
+  if (page === 'crucible') {
+    $('overlay').classList.add('pick');
+    $('overlay').setAttribute('aria-label', '坩埚检测和点位选择');
+    $('overlay').onpointerdown = beginPick;
+    $('overlay').onpointermove = updatePick;
+    $('overlay').onpointerup = finishPick;
+    $('overlay').onpointercancel = cancelPick;
+    $('inspector').innerHTML = `
+      <form id="crucible-grasp-form">
+        <label class="field">抓取目标<select id="crucible-target" disabled>
+          <option value="crucible">crucible（坩埚，默认）</option>
+        </select></label>
+        <section class="side-section" aria-labelledby="crucible-detection-title">
+          <h2 id="crucible-detection-title">坩埚检测</h2>
+          <button type="button" id="crucible-scan" class="primary wide">点击识别坩埚</button>
+          <p class="metadata" id="crucible-scan-state" aria-live="polite"></p>
+          <p class="metadata text-hint">检测结果按画面从左到右编号。请选择要抓取的坩埚序号。</p>
+        </section>
+        <label class="field">坩埚型号<select id="crucible-size">
+          <option value="small">小坩埚 · Ø53 × H45 mm</option>
+          <option value="large">大坩埚 · Ø64 × H60 mm</option>
+        </select></label>
+        ${coordinateFields('a', '抓取目标 A', true)}
+        ${coordinateFields('b', '放置中心 B', false)}
+        <section class="side-section">
+          <h2>任务模式</h2>
+          <div id="task-modes" class="button-row task-mode-buttons" role="group" aria-label="坩埚任务模式">
+            ${Object.entries(crucibleOperations).map(([key, op]) => `<button type="button" value="${key}">${op.label}</button>`).join('')}
+          </div>
+          <label class="field">画面点击用途<select id="pick-mode"></select></label>
+        </section>
+        <section class="side-section">
+          <h2>坩埚抓取位姿</h2>
+          <p class="metadata">绕基座 Z 轴筛选 8 个夹爪方向，检查下降和携锅抬升路径。</p>
+          <p class="metadata" id="crucible-pose-state"></p>
+        </section>
+        <div class="button-row">
+          <button type="button" id="crucible-clear">清除点位并恢复实时</button>
+          <button type="button" id="crucible-reset">复位抓取任务</button>
+          <button type="button" id="crucible-start" class="primary" disabled>启动所选任务</button>
+        </div>
+      </form>`;
+    $('crucible-scan').onclick = scanCrucibles;
+    $('crucible-clear').onclick = () => {
+      const task = tasks.crucible;
+      task.pickSequence++;
+      task.locateSequence++;
+      Object.assign(task, {frame: null, textResult: null, detection: null, a: null, b: null, drafts: {}});
+      renderCruciblePage();
+      renderPoints();
+      overlay();
+      refreshFrame();
+      message('已恢复实时画面并清除坩埚点位');
+    };
+    $('crucible-reset').onclick = resetCrucibleTask;
+    for (const input of $('crucible-grasp-form').querySelectorAll('input[type="number"]')) {
+      input.addEventListener('input', renderPoints);
+    }
+    for (const button of $('task-modes').querySelectorAll('button')) {
+      button.onclick = () => {
+        const task = tasks.crucible;
+        if (task.operation !== button.value) {
+          task.operation = button.value;
+          task.pickSequence++;
+          renderOperation();
+          renderPoints();
+          renderCruciblePage();
+          overlay();
+        }
+      };
+    }
+    $('pick-mode').onchange = event => {
+      tasks.crucible.mode = event.target.value;
+      message(event.target.value === 'b' ? '点击希望放置坩埚的中心' : '点击要抓取的坩埚');
+    };
+    $('crucible-size').value = tasks.crucible.size;
+    $('crucible-size').onchange = event => {
+      tasks.crucible.size = event.target.value;
+      renderCruciblePage();
+      overlay();
+    };
+    bindPointFields('a');
+    $('point-a').querySelectorAll('input').forEach(input => { input.readOnly = true; });
+    bindPointFields('b');
+    $('target-a').onchange = () => selectTarget('a');
+    $('crucible-start').onclick = startCrucibleTask;
+    renderOperation();
+    renderCruciblePage();
+    renderPoints();
     renderStatus();
     refreshFrame();
     return;
@@ -1137,7 +1209,7 @@ function mount() {
     visionStatusTimer = null;
   }
   if (detection) {
-    $('read-detection').onclick = readDetection;
+    $('read-detection').onclick = () => readDetection();
     $('candidate-list').onchange = event => {
       const task = tasks.detect;
       task.pickSequence++;
@@ -1160,6 +1232,10 @@ function mount() {
     $('text-form').onsubmit = locateText;
     if ($('target-a')) $('target-a').onchange = () => selectTarget('a');
     updateTextStatus();
+  }
+  if (page === 'crucible') {
+    $('target-a').onchange = () => selectTarget('a');
+    renderCruciblePage();
   }
   if (motion || detection) {
     $('text-source').value = tasks[page].textSource;
@@ -1241,7 +1317,9 @@ function mount() {
 
 function renderOperation() {
   const task = tasks[page];
-  const {points} = operations[task.operation];
+  const taskModes = page === 'crucible' ? crucibleOperations : operations;
+  if (!taskModes[task.operation]) task.operation = 'both';
+  const {points} = taskModes[task.operation];
   for (const button of $('task-modes').querySelectorAll('button')) {
     button.setAttribute('aria-pressed', String(button.value === task.operation));
   }
@@ -1254,7 +1332,8 @@ function renderOperation() {
 
 function previewTask() {
   const task = tasks[page];
-  const {label, points} = operations[task.operation];
+  const taskModes = page === 'crucible' ? crucibleOperations : operations;
+  const {label, points} = taskModes[task.operation];
   const missing = points.filter(mode => !task[mode] || !task[mode].xyz);
   const output = $('preview-state');
   if (missing.length) {
@@ -1298,8 +1377,13 @@ function selectTarget(mode) {
   task.pickSequence++;
   task[mode] = {...point, camera: task.camera, targetNumber: number,
     source, coordinates: item.coordinates};
+  if (page === 'crucible' && mode === 'a') {
+    task.size = item.geometry.size;
+    $('crucible-size').value = task.size;
+  }
   delete task.drafts[mode];
   renderPoints();
+  if (page === 'crucible') renderCruciblePage();
   overlay();
   message('');
 }
@@ -1388,6 +1472,121 @@ function renderPoints() {
   clearPointPreview();
 }
 
+function renderCruciblePage() {
+  if (page !== 'crucible' || !$('crucible-scan-state')) return;
+  const task = tasks.crucible;
+  const taskMode = crucibleOperations[task.operation];
+  const result = task.textResult;
+  const count = result && result.targets ? result.targets.length : 0;
+  const selected = task.a && task.a.targetNumber ? `已选择坩埚 #${task.a.targetNumber}` :
+    '尚未选择坩埚';
+  const unresolved = result && result.unresolved && result.unresolved.length;
+  $('crucible-scan-state').textContent = result ?
+    `已识别 ${count} 个候选 · ${selected}${unresolved ? ' · 有候选定位不可靠，请重新识别' : ''}` : '等待识别';
+  const poseState = $('crucible-pose-state');
+  if (poseState) poseState.textContent = task.a && task.a.xyz ?
+    `检测位置 A · ${task.a.xyz.map(value => (value * 1000).toFixed(1)).join(' / ')} mm · ${selected}` :
+    '请选择坩埚序号或在画面中点选目标';
+  const start = $('crucible-start');
+  if (start) {
+    const missing = taskMode.points.some(mode => !task[mode] || !task[mode].xyz);
+    const phase = status.crucible_task && status.crucible_task.phase;
+    const notReady = !status.arm || !status.moveit || !status.gripper ||
+      !status.crucible_executor_ready || status.task_active ||
+      emergencyStopBlocksMotion() || (phase && phase !== 'WAIT_POSES');
+    start.disabled = missing || unresolved || !task.a?.targetNumber || crucibleScanPending || notReady;
+    start.textContent = '启动';
+  }
+  const reset = $('crucible-reset');
+  if (reset) {
+    const phase = status.crucible_task && status.crucible_task.phase;
+    reset.disabled = !status.crucible_reset_ready ||
+      (phase && !['WAIT_POSES', 'DONE', 'FAILED'].includes(phase));
+  }
+}
+
+async function startCrucibleTask() {
+  const task = tasks.crucible;
+  const taskMode = crucibleOperations[task.operation];
+  if (taskMode.points.some(mode => !task[mode] || !task[mode].xyz)) {
+    message('请先选择坩埚并设置所选任务需要的点位', true);
+    return;
+  }
+  const targetLabel = task.a && task.a.targetNumber ? `坩埚 #${task.a.targetNumber}` : '画面点选的坩埚';
+  if (!window.confirm(`启动“${taskMode.label}”，目标为${targetLabel}？`)) return;
+  const start = $('crucible-start');
+  start.disabled = true;
+  try {
+    await request('/api/crucible/start', {
+      target: 'crucible',
+      task_mode: task.operation,
+      crucible_size: $('crucible-size').value,
+      target_number: task.a && task.a.targetNumber || null,
+      image_frame: task.textResult?.id,
+      placement_xyz: task.b && task.b.xyz || null,
+    });
+  } catch (error) {
+    message(error.message, true);
+  } finally {
+    renderCruciblePage();
+  }
+}
+
+async function resetCrucibleTask() {
+  const button = $('crucible-reset');
+  if (!button || button.disabled) return;
+  button.disabled = true;
+  try {
+    const result = await request('/api/crucible/reset', {});
+    const task = tasks.crucible;
+    task.pickSequence++;
+    Object.assign(task, {frame: null, textResult: null, detection: null,
+      a: null, b: null, drafts: {}});
+    renderPoints();
+    renderCruciblePage();
+    refreshFrame();
+    overlay();
+    message(result.message || '坩埚抓取任务已复位');
+  } catch (error) {
+    message(error.message, true);
+  } finally {
+    renderCruciblePage();
+  }
+}
+
+async function scanCrucibles() {
+  if (crucibleScanPending || !status.camera) return;
+  const version = viewVersion;
+  crucibleScanPending = true;
+  const button = $('crucible-scan');
+  button.disabled = true;
+  $('crucible-scan-state').textContent = '正在识别坩埚…';
+  try {
+    const result = await request('/api/crucible/scan', {});
+    if (version !== viewVersion) return;
+    const task = tasks.crucible;
+    task.pickSequence++;
+    task.frame = result;
+    task.textResult = result;
+    task.detection = null;
+    task.a = null;
+    task.b = null;
+    renderPoints();
+    renderCruciblePage();
+    refreshFrame();
+    overlay();
+    message(result.message || '坩埚识别完成，请选择序号');
+  } catch (error) {
+    if (version === viewVersion) {
+      $('crucible-scan-state').textContent = error.message;
+      message(error.message, true);
+    }
+  } finally {
+    crucibleScanPending = false;
+    if (version === viewVersion) button.disabled = false;
+  }
+}
+
 function refreshFrame() {
   if (!$('camera-image')) return;
   const role = currentCamera();
@@ -1435,7 +1634,8 @@ function overlay() {
       ctx.lineWidth = 2;
       ctx.strokeRect(...task.detection.box);
     }
-    const modes = $('task-modes') ? operations[task.operation].points : ['a', 'b'];
+    const taskModes = page === 'crucible' ? crucibleOperations : operations;
+    const modes = $('task-modes') ? taskModes[task.operation].points : ['a', 'b'];
     if (task.textResult && task.textResult.id === frame.id) {
       ctx.font = 'bold 17px sans-serif';
       for (const target of task.textResult.targets) {
@@ -1557,15 +1757,29 @@ async function requestPoint(frame, mode, box) {
   const source = task.textSource || 'rs';
   const version = viewVersion;
   const sequence = ++task.pickSequence;
+  if (page === 'crucible' && mode === 'a') {
+    const u = (box[0] + box[2]) * 0.5;
+    const v = (box[1] + box[3]) * 0.5;
+    const target = textFrame && task.textResult.targets.filter(item => {
+      const [x, y, width, height] = item.box;
+      return u >= x && u <= x + width && v >= y && v <= y + height;
+    }).sort((a, b) => Math.hypot(u - a.u, v - a.v) - Math.hypot(u - b.u, v - b.v))[0];
+    if (!target) return message('请在识别画面中选择坩埚，或用编号选择', true);
+    $('target-a').value = String(target.number);
+    selectTarget('a');
+    return;
+  }
   try {
     const point = await request('/api/point', {frame: frame.id, camera: frame.camera || task.camera,
                                                 box, source,
                                                 text_frame: Boolean(textFrame)});
     if (version !== viewVersion || sequence !== task.pickSequence) return;
-    task[mode] = {...point, camera: frame.camera || task.camera, source};
+    const selectedPoint = {...point, camera: frame.camera || task.camera, source};
+    task[mode] = selectedPoint;
     delete task.drafts[mode];
     task.frame = frame;
     renderPoints();
+    if (page === 'crucible') renderCruciblePage();
     refreshFrame();
     overlay();
     message(point.xyz ? (mode === 'b' ? '放置中心 B 已设置' : '已读取框选中心坐标') :
@@ -1575,7 +1789,7 @@ async function requestPoint(frame, mode, box) {
   }
 }
 
-async function readDetection(existingRequestId = null) {
+async function readDetection() {
   const target = $('cup-target') ? $('cup-target').value : 'cup';
   const targetLabel = target === 'chips' ? '薯片' : '杯子';
   const version = viewVersion;
@@ -1584,17 +1798,24 @@ async function readDetection(existingRequestId = null) {
   let scanRequestId = null;
   cupScanPending = true;
   task.frame = task.detection = task.a = null;
+  for (const axis of ['x', 'y', 'z']) {
+    const field = $(`cup-place-${axis}`);
+    if (field) field.value = cupPlacementDefaults[axis];
+  }
   refreshFrame();
   if ($('cup-scan')) renderCupGrasp();
   if ($('read-detection')) $('read-detection').disabled = true;
   try {
+    message(`正在准备${targetLabel}识别…`);
+    const currentTask = target === 'chips' ? status.chips_task : status.cup_task;
+    const resetReady = target === 'chips' ? status.chips_reset_ready : status.cup_reset_ready;
     let requestResult;
-    if (existingRequestId != null) {
-      requestResult = {request_id: existingRequestId};
-    } else if ((target === 'chips' ? status.chips_task : status.cup_task) &&
-               ['DONE', 'FAILED'].includes((target === 'chips' ? status.chips_task : status.cup_task).phase)) {
+    if (currentTask && resetReady &&
+        ['WAIT_POSES', 'DONE', 'FAILED'].includes(currentTask.phase)) {
+      message(`正在复位${targetLabel}抓取任务并重新识别…`);
       requestResult = await request('/api/cup-grasp/reset', {target});
     } else {
+      message(`正在刷新并识别${targetLabel}…`);
       requestResult = await request('/api/cup-grasp/scan', {target});
     }
     if (requestResult.request_id == null) {
@@ -1602,7 +1823,7 @@ async function readDetection(existingRequestId = null) {
     }
     scanRequestId = requestResult.request_id;
     let scanResult = null;
-    for (let attempt = 0; attempt < 240; attempt++) {
+    for (let attempt = 0; attempt < 120; attempt++) {
       if (version !== viewVersion || sequence !== task.pickSequence) return;
       scanResult = await request(`/api/cup-grasp/scan-status?target=${target}`);
       if (scanResult.request_id === scanRequestId &&
@@ -1619,13 +1840,13 @@ async function readDetection(existingRequestId = null) {
     }
     message(`${targetLabel}已识别，正在准备抓取位姿…`);
     let data;
-    for (let attempt = 0; attempt < 40; attempt++) {
+    for (let attempt = 0; attempt < 32; attempt++) {
       if (version !== viewVersion || sequence !== task.pickSequence) return;
       try {
         data = await request(`/api/detection?target=${target}`);
         break;
       } catch (error) {
-        if (attempt === 39) throw error;
+        if (attempt === 31) throw error;
         await new Promise(resolve => setTimeout(resolve, 250));
       }
     }

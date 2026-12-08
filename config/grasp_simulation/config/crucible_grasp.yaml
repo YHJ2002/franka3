@@ -1,0 +1,51 @@
+# Ceramic crucible profiles and conservative Robotiq contact-grasp settings.
+target: crucible
+status: integrated_requires_hardware_validation
+sizes:
+  small:
+    diameter_m: 0.053
+    height_m: 0.045
+  large:
+    diameter_m: 0.064
+    height_m: 0.060
+detection:
+  prompt: white ceramic crucible
+  box_threshold: 0.5
+  text_threshold: 0.5
+  fallback_prompt: small ceramic cup
+  fallback_box_threshold: 0.22
+  fallback_text_threshold: 0.18
+  min_projected_diagonal_m: 0.025
+  max_projected_diagonal_m: 0.105
+grasp:
+  direction_count: 8
+  yaw_angles_deg: [0, 45, 90, 135, 180, 225, 270, 315]
+  pose_method: rgbd_ransac_circle_on_table
+  table_z_hint_m: -0.030
+  pregrasp_distance_m: 0.100
+  lift_height_m: 0.100
+  dense_scene_collision_check: true
+  scene_obstacle_margin_m: 0.008
+  minimum_clearance_m: 0.010
+  cartesian_max_step_m: 0.003
+  revolute_jump_threshold_rad: 0.20
+  collision_check_descent_only: true
+  pregrasp_joint_tolerance_rad: 0.005
+  validated_path_start_tolerance_rad: 0.020
+  # Conservative open Robotiq 2F-85 collision proxy in the calibrated TCP frame.
+  gripper_collision_boxes_tcp:
+    - center_m: [0.0, 0.0, -0.115]
+      size_m: [0.085, 0.140, 0.080]
+    - center_m: [0.0, 0.054, -0.035]
+      size_m: [0.035, 0.026, 0.105]
+    - center_m: [0.0, -0.054, -0.035]
+      size_m: [0.035, 0.026, 0.105]
+  execution_enabled: true
+  gripper:
+    mode: contact
+    force_raw: 40
+    ros_contact_effort: 20.0
+    contact_tolerance_m: 0.006
+    confirm_contact_from: robotiq_gOBJ_closing_contact
+    require_contact_feedback: true
+    contact_feedback_is_lift_verification: false

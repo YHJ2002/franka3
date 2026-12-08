@@ -16,6 +16,9 @@ from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
+from tf2_ros import Buffer, TransformListener
+
+from object_geometry import chips_geometry, mask_points, table_plane
 
 
 def depth_m_to_z16(depth_m):
@@ -25,6 +28,17 @@ def depth_m_to_z16(depth_m):
         np.clip(np.rint(depth_m * 10000.0), 0, 65535),
         0,
     ).astype(np.uint16)
+
+
+def camera_transform(transform):
+    q, p = transform.rotation, transform.translation
+    x, y, z, w = q.x, q.y, q.z, q.w
+    rotation = np.array([
+        [1 - 2*(y*y + z*z), 2*(x*y - z*w), 2*(x*z + y*w)],
+        [2*(x*y + z*w), 1 - 2*(x*x + z*z), 2*(y*z - x*w)],
+        [2*(x*z - y*w), 2*(y*z + x*w), 1 - 2*(x*x + y*y)],
+    ])
+    return rotation, np.array([p.x, p.y, p.z])
 
 
 class VisionRosBridge(Node):
@@ -38,8 +52,12 @@ class VisionRosBridge(Node):
         self.declare_parameter('request_timeout_ms', 120000)
         self.declare_parameter('debug_save_every_n', 0)
         self.declare_parameter('continuous_cup_detection', True)
+        self.declare_parameter('chips_table_z_hint_m', -0.030)
+        self.declare_parameter('chips_thickness_m', 0.025)
 
         self.bridge = CvBridge()
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
         self.zmq_context = zmq.Context.instance()
         self.last_error_at = 0.0
         self.frame_count = 0
@@ -75,11 +93,14 @@ class VisionRosBridge(Node):
             [image_sub, depth_sub, info_sub], queue_size=2, slop=0.1)
         self.sync.registerCallback(self._on_frame)
 
-    def _publish_scan_status(self, target, request_id, state, message):
+    def _publish_scan_status(self, target, request_id, state, message, image_frame=None):
         publisher = self.scan_status_pub if target == 'cup' else self.chips_scan_status_pub
-        publisher.publish(String(data=json.dumps({
+        status = {
             'request_id': request_id, 'state': state, 'message': message,
-        }, ensure_ascii=False)))
+        }
+        if image_frame is not None:
+            status['image_frame'] = image_frame
+        publisher.publish(String(data=json.dumps(status, ensure_ascii=False)))
 
     def _request_scan(self, _request, response, target):
         if self.pending_scan_id is not None:
@@ -110,9 +131,12 @@ class VisionRosBridge(Node):
         try:
             self.frame_count += 1
             bgr = self.bridge.imgmsg_to_cv2(image_msg, desired_encoding='bgr8')
-            depth_m = self.bridge.imgmsg_to_cv2(
-                depth_msg, desired_encoding='32FC1')
-            if depth_m.shape != bgr.shape[:2]:
+            depth_m = self.bridge.imgmsg_to_cv2(depth_msg).astype(np.float32)
+            if depth_msg.encoding == '16UC1':
+                depth_m *= 0.001
+            if (depth_msg.encoding not in ('32FC1', '16UC1') or depth_m.shape != bgr.shape[:2]
+                    or image_msg.header.frame_id != depth_msg.header.frame_id
+                    or image_msg.header.frame_id != camera_info.header.frame_id):
                 raise RuntimeError('Aligned depth and color image dimensions differ')
             depth_z16 = depth_m_to_z16(depth_m)
             ok, encoded = cv2.imencode(
@@ -129,6 +153,8 @@ class VisionRosBridge(Node):
                     float(camera_info.k[0]), float(camera_info.k[4]),
                     float(camera_info.k[2]), float(camera_info.k[5]),
                 ],
+                'distortion': [float(value) for value in camera_info.d],
+                'distortion_model': camera_info.distortion_model,
                 'color': base64.b64encode(encoded.tobytes()).decode('ascii'),
                 'depth': base64.b64encode(
                     np.ascontiguousarray(depth_z16).tobytes()).decode('ascii'),
@@ -154,20 +180,22 @@ class VisionRosBridge(Node):
             detection = next((
                 item for item in response.get('detections', [])
                 if len(item) >= 5 and item[0].lower() == scan_target
-                and item[1] is not None
+                and (scan_target == 'chips' or item[1] is not None)
             ), None)
             if detection is None:
                 if scan_id is not None:
                     target_label = '杯子' if scan_target == 'cup' else '薯片'
                     self._publish_scan_status(
-                        scan_target, scan_id, 'not_found', f'当前画面没有检测到{target_label}')
+                        scan_target, scan_id, 'not_found',
+                        f'当前画面没有检测到{target_label}',
+                        f'{image_msg.header.stamp.sec}-{image_msg.header.stamp.nanosec}')
                 return
 
             mask_bytes = base64.b64decode(detection[4])
             mask = cv2.imdecode(
                 np.frombuffer(mask_bytes, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
             if mask is None or mask.shape != bgr.shape[:2]:
-                raise RuntimeError('Cup mask is missing or has an unexpected size')
+                raise RuntimeError('检测掩码缺失或尺寸与 RGB-D 不符')
 
             depth = response['depth_mm']
             if depth.get('encoding') != '16UC1':
@@ -185,19 +213,35 @@ class VisionRosBridge(Node):
                 self.depth_pub.publish(self.bridge.cv2_to_imgmsg(
                     depth_array, encoding='16UC1', header=image_msg.header))
             else:
+                transform = self.tf_buffer.lookup_transform(
+                    'fr3_link0', image_msg.header.frame_id,
+                    rclpy.time.Time.from_msg(image_msg.header.stamp)).transform
+                rotation, translation = camera_transform(transform)
+                camera = (np.array(camera_info.k).reshape(3, 3), np.array(camera_info.d),
+                          camera_info.distortion_model, rotation, translation)
+                foreground = mask > 0
+                plane = table_plane(
+                    depth_m, foreground, *camera,
+                    seed_z=float(self.get_parameter('chips_table_z_hint_m').value))
+                points = mask_points(depth_m, foreground, *camera)
+                xyz, yaw = chips_geometry(
+                    points, plane, float(self.get_parameter('chips_thickness_m').value))
                 self.chips_mask_pub.publish(mask_message)
                 pose = PoseStamped()
                 pose.header.stamp = image_msg.header.stamp
                 pose.header.frame_id = 'fr3_link0'
-                pose.pose.position.x = float(detection[1]) / 1000.0
-                pose.pose.position.y = float(detection[2]) / 1000.0
-                pose.pose.position.z = float(detection[3]) / 1000.0
-                pose.pose.orientation.w = 1.0
+                pose.pose.position.x, pose.pose.position.y, pose.pose.position.z = map(float, xyz)
+                pose.pose.orientation.z = float(np.sin(yaw / 2))
+                pose.pose.orientation.w = float(np.cos(yaw / 2))
                 self.chips_observed_pose_pub.publish(pose)
+                self.get_logger().info(
+                    f'薯片点云中心 {xyz * 1000} mm，长轴方向 {np.degrees(yaw):.1f}°')
             if scan_id is not None:
                 target_label = '杯子' if scan_target == 'cup' else '薯片'
                 self._publish_scan_status(
-                    scan_target, scan_id, 'detected', f'{target_label}已检测，正在计算抓取位姿')
+                    scan_target, scan_id, 'detected',
+                    f'{target_label}已检测，正在计算抓取位姿',
+                    f'{image_msg.header.stamp.sec}-{image_msg.header.stamp.nanosec}')
         except Exception as error:
             if scan_id is not None:
                 self._publish_scan_status(scan_target, scan_id, 'error', str(error))

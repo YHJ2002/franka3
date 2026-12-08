@@ -8,7 +8,7 @@ object:
   mass_kg: 0.015
   type: flexible_fragile
   collision_model: box
-  center_z_m: -0.030
+  table_z_hint_m: -0.030
 
 grasp:
   opening_m: 0.063

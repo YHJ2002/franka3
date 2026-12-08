@@ -20,7 +20,6 @@ def generate_launch_description():
             package='grasp_simulation',
             executable='chips_grasp_pose_generator',
             parameters=[{
-                'center_z_m': object_profile['center_z_m'],
                 'thickness_m': object_profile['thickness_m'],
                 'grasp_width_m': grasp_profile['opening_m'],
                 'pregrasp_distance_m': grasp_profile['pregrasp_distance_m'],

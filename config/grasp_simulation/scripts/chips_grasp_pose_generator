@@ -1,11 +1,6 @@
 #!/usr/bin/env python3
 
-"""Generate provisional grasp poses for the flexible chips package.
-
-This node deliberately has its own topics and parameters. It is kept separate
-from the cup pose generator until chips perception and its final grasp policy
-are supplied.
-"""
+"""Generate grasp poses from the measured chips centre and principal axis."""
 
 import copy
 import math
@@ -23,7 +18,6 @@ class ChipsGraspPoseGenerator(Node):
         self.declare_parameter('pregrasp_topic', '/grasp/chips/pregrasp_pose')
         self.declare_parameter('grasp_topic', '/grasp/chips/grasp_pose')
         self.declare_parameter('lift_topic', '/grasp/chips/lift_pose')
-        self.declare_parameter('center_z_m', -0.030)
         self.declare_parameter('thickness_m', 0.025)
         self.declare_parameter('grasp_width_m', 0.063)
         self.declare_parameter('pregrasp_distance_m', 0.100)
@@ -67,25 +61,28 @@ class ChipsGraspPoseGenerator(Node):
                 ('grasp_orientation_x', 'grasp_orientation_y',
                  'grasp_orientation_z', 'grasp_orientation_w'),
                 'Grasp orientation')
-            center_z = float(self.get_parameter('center_z_m').value)
             thickness = float(self.get_parameter('thickness_m').value)
             grasp_width = float(self.get_parameter('grasp_width_m').value)
             pregrasp_distance = float(self.get_parameter('pregrasp_distance_m').value)
             lift_height = float(self.get_parameter('lift_height_m').value)
-            values = [center_z, thickness, grasp_width, pregrasp_distance, lift_height]
-            if not all(math.isfinite(value) and value > 0.0 for value in values[1:]):
+            values = [thickness, grasp_width, pregrasp_distance, lift_height]
+            if not all(math.isfinite(value) and value > 0.0 for value in values):
                 raise ValueError('chips grasp distances and thickness must be positive')
             if grasp_width > 0.085:
                 raise ValueError('chips grasp opening exceeds the configured Robotiq width')
-            if not math.isfinite(center_z):
-                raise ValueError('chips center Z must be finite')
+            measured = chips_pose.pose.orientation
+            if not (math.isfinite(measured.z) and math.isfinite(measured.w) and
+                    abs(math.hypot(measured.z, measured.w) - 1.0) < 0.01):
+                raise ValueError('chips principal axis is invalid')
+            x, y, z, w = orientation
+            orientation = (measured.w*x - measured.z*y, measured.w*y + measured.z*x,
+                           measured.w*z + measured.z*w, measured.w*w - measured.z*z)
         except (TypeError, ValueError) as exc:
             self.get_logger().error(f'Invalid chips grasp profile: {exc}')
             return
 
         def target(offset):
             pose = copy.deepcopy(chips_pose)
-            pose.pose.position.z = center_z
             pose.pose.position.x += approach[0] * offset
             pose.pose.position.y += approach[1] * offset
             pose.pose.position.z += approach[2] * offset
@@ -96,7 +93,7 @@ class ChipsGraspPoseGenerator(Node):
         pregrasp = target(thickness * 0.5 + pregrasp_distance)
         grasp = target(0.0)
         lift = target(lift_height)
-        self.chips_pose_pub.publish(grasp)
+        self.chips_pose_pub.publish(chips_pose)
         self.pregrasp_pub.publish(pregrasp)
         self.grasp_pub.publish(grasp)
         self.lift_pub.publish(lift)
