@@ -32,6 +32,7 @@ from geometry_msgs.msg import PoseStamped
 from moveit_msgs.msg import (
     BoundingVolume,
     Constraints,
+    JointConstraint,
     OrientationConstraint,
     PositionConstraint,
     RobotState,
@@ -207,6 +208,7 @@ class Console(Node):
         self.crucible_scan = None
         self.chips_scan = None
         self.joints = None
+        self.recovery_joint_positions = None
         self.masks = deque(maxlen=12)
         self.chips_masks = deque(maxlen=12)
         self.logs = deque(maxlen=400)
@@ -252,6 +254,12 @@ class Console(Node):
             Trigger, '/chips_grasp_executor/emergency_stop')
         self.crucible_emergency_stop = self.create_client(
             Trigger, '/crucible_grasp_executor/emergency_stop')
+        self.cup_resume_after_stop = self.create_client(
+            Trigger, '/cup_grasp_executor/resume_after_emergency_stop')
+        self.chips_resume_after_stop = self.create_client(
+            Trigger, '/chips_grasp_executor/resume_after_emergency_stop')
+        self.crucible_resume_after_stop = self.create_client(
+            Trigger, '/crucible_grasp_executor/resume_after_emergency_stop')
         self.emergency_stop_client = self.create_client(Trigger, '/robot/emergency_stop')
         self.emergency_stop_reset_client = self.create_client(
             Trigger, '/robot/emergency_stop/reset')
@@ -349,7 +357,14 @@ class Console(Node):
                     self.ee_poses.append((Time.from_msg(msg.header.stamp).nanoseconds, transform))
 
     def on_joints(self, msg):
-        self.joints = (time.monotonic(), dict(zip(msg.name, msg.position)))
+        positions = dict(zip(msg.name, msg.position))
+        if all(name in positions and np.isfinite(float(positions[name]))
+               for name in ARM_JOINTS):
+            with self.lock:
+                self.joints = (time.monotonic(), positions)
+                if self.recovery_joint_positions is None:
+                    self.recovery_joint_positions = {
+                        name: float(positions[name]) for name in ARM_JOINTS}
 
     def on_cup(self, msg):
         self.cup = (time.monotonic(), msg)
@@ -368,11 +383,14 @@ class Console(Node):
             setattr(self, f'{target}_task', (time.monotonic(), state))
             if state['phase'] != 'WAIT_POSES':
                 setattr(self, f'{target}_start_requested', False)
+            if target == 'crucible' and state['phase'] == 'DONE':
+                self.crucible_scan = None
             run = getattr(self, f'{target}_run')
             if run and state['phase'] in ('DONE', 'FAILED') and not run.get('logged'):
                 run['logged'] = True
                 initial_pose = run['initial_pose']
                 elapsed = time.monotonic() - run['started']
+                setattr(self, f'{target}_run', None)
             else:
                 run = None
         if run:
@@ -886,6 +904,7 @@ class Console(Node):
                                         and self.forward_kinematics.service_is_ready()),
                 'target_motion': json.loads(json.dumps(self.target_motion_state)),
                 'joints': joint_state[1] if joint_state and now - joint_state[0] < 2 else {},
+                'recovery_available': self.recovery_joint_positions is not None,
                 'tcp': {'xyz': pose[1], 'frame': pose[2]} if pose and now - pose[0] < 2 else None}
         current = {key: bool(state[key]) for key in ('camera', 'detection', 'arm', 'moveit', 'gripper')}
         if self.tcp_config and pose and now - pose[0] < 2:
@@ -922,6 +941,19 @@ class Console(Node):
         status = self.status()
         if status['task_active'] or status['pickplace_active']:
             raise Unavailable('抓取任务进行中，不能重新扫描')
+        task_key = 'chips_task' if target == 'chips' else 'cup_task'
+        task_state = status.get(task_key)
+        if task_state and task_state.get('phase') in ('DONE', 'FAILED'):
+            if status['emergency_stop_latched']:
+                raise Unavailable('急停期间不能重新开始识别')
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                task_state = self.status().get(task_key)
+                if task_state and task_state.get('phase') == 'WAIT_POSES':
+                    break
+                time.sleep(0.05)
+            else:
+                raise Unavailable(f'{target_label}执行器仍在清理上次任务，请稍后重试')
         if not status['camera']:
             raise Unavailable('固定相机没有新鲜 RGB-D 画面')
         scan_client = self.cup_scan_client if target == 'cup' else self.chips_scan_client
@@ -1161,6 +1193,7 @@ class Console(Node):
                         'height_m': top,
                         'radius_m': max(nominal_radius, neighbor['radius_m']),
                         'number': item['number'],
+                        'collision_id': f'crucible_obstacle_{len(obstacles)}',
                     })
 
                 parameters = {
@@ -1180,8 +1213,6 @@ class Console(Node):
                     'scene_obstacles_json': json.dumps(obstacles),
                     'scene_obstacle_margin_m': margin,
                     'full_cartesian_grasp_evaluation': True,
-                    'collision_check_descent_only': bool(
-                        grasp['collision_check_descent_only']),
                     'gripper_collision_boxes_json': json.dumps(
                         grasp['gripper_collision_boxes_tcp']),
                     'minimum_grasp_clearance_m': float(
@@ -1221,6 +1252,15 @@ class Console(Node):
                 }, '坩埚位姿生成器')
                 set_parameters(self.crucible_parameters, parameters, '坩埚抓取执行器')
 
+                reset_deadline = time.monotonic() + 5.0
+                while time.monotonic() < reset_deadline:
+                    executor_state = self.status().get('crucible_task')
+                    if executor_state and executor_state.get('phase') == 'WAIT_POSES':
+                        break
+                    time.sleep(0.05)
+                else:
+                    raise Unavailable('坩埚执行器仍在收尾上次任务，请稍后重试')
+
                 pose = PoseStamped()
                 pose.header.stamp = self.get_clock().now().to_msg()
                 pose.header.frame_id = BASE_FRAME
@@ -1248,6 +1288,8 @@ class Console(Node):
 
                 initial_pose, _ = self.current_flange_pose()
                 with self.lock:
+                    self.recovery_joint_positions = {
+                        name: float(status['joints'][name]) for name in ARM_JOINTS}
                     self.crucible_start_requested = True
                     self.crucible_run = {
                         'started': time.monotonic(),
@@ -1501,6 +1543,7 @@ class Console(Node):
                     'grasp_width': gripper_width_mm / 1000,
                     'return_to_start': task_mode == 'return',
                     'manual_place_enabled': task_mode == 'place',
+                    'attach_object_for_planning': target != 'cup',
                     'manual_place_x': float(placement_mm[0]) / 1000 if placement_mm is not None else 0.0,
                     'manual_place_y': float(placement_mm[1]) / 1000 if placement_mm is not None else 0.0,
                     'manual_place_z': float(placement_mm[2]) / 1000 if placement_mm is not None else 0.0,
@@ -1517,6 +1560,8 @@ class Console(Node):
                     raise Unavailable(f'抓取位姿配置未被执行器接受：{failed.reason}')
                 initial_pose, _ = self.current_flange_pose()
                 with self.lock:
+                    self.recovery_joint_positions = {
+                        name: float(status['joints'][name]) for name in ARM_JOINTS}
                     setattr(self, start_requested_key, True)
                     setattr(self, run_key, {
                         'started': time.monotonic(),
@@ -2380,6 +2425,7 @@ class Console(Node):
             self.pickplace_abort.set()
             self.target_motion_abort.set()
             self.target_motion_previews.clear()
+            self.pickplace_previews.clear()
             goal = self.active_arm_goal
         with self.emergency_stop_operation_lock:
             if goal is not None:
@@ -2439,9 +2485,135 @@ class Console(Node):
             response = self._clear_adapter_emergency_stop(timeout=15.0)
             with self.lock:
                 self.emergency_stop_latched = False
-        self.add_log('软件急停锁定已解除。抓取执行器如处于失败状态，需在对应任务页单独复位。',
-                     'WARN')
-        return {'ok': True, 'message': response.message}
+        cleanup_errors = self._resume_grasp_executors_after_estop()
+        message = '软件急停已解除，其他操作已恢复'
+        if cleanup_errors:
+            message += '；部分抓取执行器仍在等待轨迹取消完成'
+        self.add_log(message, 'WARN' if cleanup_errors else 'INFO')
+        return {'ok': True, 'message': message,
+                'cleanup_errors': cleanup_errors}
+
+    def _resume_grasp_executors_after_estop(self):
+        clients = (
+            ('抓杯', self.cup_resume_after_stop),
+            ('抓薯片', self.chips_resume_after_stop),
+            ('抓坩埚', self.crucible_resume_after_stop),
+        )
+        errors = []
+        for label, client in clients:
+            deadline = time.monotonic() + 6.0
+            last_message = '恢复接口离线'
+            while time.monotonic() < deadline:
+                if client.service_is_ready():
+                    try:
+                        result = self.wait(client.call_async(Trigger.Request()), 2.0)
+                    except Exception as exc:
+                        last_message = str(exc)
+                    else:
+                        if result.success:
+                            break
+                        last_message = result.message
+                time.sleep(0.2)
+            else:
+                errors.append(f'{label}执行器：{last_message}')
+                self.add_log(f'{label}执行器尚未恢复：{last_message}', 'WARN')
+        return errors
+
+    def restore_initial_robot_pose(self):
+        with self.lock:
+            if self.emergency_stop_latched:
+                raise Unavailable('请先解除软件急停，再恢复初始位姿')
+            target_joints = (dict(self.recovery_joint_positions)
+                             if self.recovery_joint_positions else None)
+        if target_joints is None:
+            raise Unavailable('尚未记录初始关节位姿，请等待 FR3 关节状态后重试')
+        if not self.pickplace_lock.acquire(blocking=False):
+            raise Unavailable('其他机械臂任务仍在执行，不能恢复初始位姿')
+        try:
+            state = self.status()
+            if state['task_active'] or state['pickplace_active'] or state['target_motion_active']:
+                raise Unavailable('抓取或运动任务仍在执行，等待其取消后再恢复')
+            if not state['arm']:
+                raise Unavailable('没有新鲜的 FR3 关节状态')
+            if not all(np.isfinite(float(state['joints'][name])) for name in ARM_JOINTS):
+                raise Unavailable('FR3 关节状态包含无效数值')
+            if not self.planner.service_is_ready() or not self.arm.server_is_ready():
+                raise Unavailable('MoveIt 规划或机械臂轨迹接口离线')
+            if not self.hand_move.server_is_ready():
+                raise Unavailable('Robotiq 张开动作接口离线')
+
+            request = GetMotionPlan.Request()
+            plan = request.motion_plan_request
+            plan.group_name = 'fr3_arm'
+            plan.pipeline_id = 'move_group'
+            plan.planner_id = 'RRTConnectkConfigDefault'
+            plan.allowed_planning_time = 8.0
+            plan.num_planning_attempts = 5
+            plan.max_velocity_scaling_factor = 0.10
+            plan.max_acceleration_scaling_factor = 0.10
+            plan.start_state.is_diff = True
+            plan.start_state.joint_state.name = list(ARM_JOINTS)
+            plan.start_state.joint_state.position = [
+                float(state['joints'][name]) for name in ARM_JOINTS]
+            constraints = Constraints()
+            constraints.name = 'restore_initial_fr3_joint_positions'
+            for name in ARM_JOINTS:
+                joint = JointConstraint()
+                joint.joint_name = name
+                joint.position = target_joints[name]
+                joint.tolerance_above = 0.02
+                joint.tolerance_below = 0.02
+                joint.weight = 1.0
+                constraints.joint_constraints.append(joint)
+            plan.goal_constraints = [constraints]
+            result = self.wait(self.planner.call_async(request), 12).motion_plan_response
+            trajectory = result.trajectory.joint_trajectory
+            if result.error_code.val != result.error_code.SUCCESS or not trajectory.points:
+                raise Unavailable(f'MoveIt 未能规划到初始关节位姿（{result.error_code.val}）')
+
+            goal = FollowJointTrajectory.Goal()
+            goal.trajectory = trajectory
+            handle = self.wait(self.arm.send_goal_async(goal), 5)
+            if not handle.accepted:
+                raise Unavailable('机械臂控制器拒绝恢复初始位姿轨迹')
+            with self.lock:
+                self.active_arm_goal = handle
+            duration = trajectory.points[-1].time_from_start
+            timeout = max(15.0, duration.sec + duration.nanosec * 1e-9 + 10.0)
+            try:
+                action_result = self.wait(handle.get_result_async(), timeout)
+            finally:
+                with self.lock:
+                    self.active_arm_goal = None
+            if action_result.status != GoalStatus.STATUS_SUCCEEDED or \
+                    action_result.result.error_code != FollowJointTrajectory.Result.SUCCESSFUL:
+                raise Unavailable('机械臂未能完成初始位姿恢复')
+            with self.lock:
+                if self.emergency_stop_latched:
+                    raise Unavailable('恢复过程中触发了急停，夹爪保持当前状态')
+
+            opened_width = self._run_gripper_action(
+                'move', float(self.gripper_config['maximum_width']),
+                float(self.gripper_config['maximum_force']))
+            expected_width = float(self.gripper_config['maximum_width']) * 1000
+            if opened_width < expected_width - 2.0:
+                raise Unavailable(
+                    f'恢复位姿已完成，但夹爪只张开到 {opened_width:.1f} mm，'
+                    f'目标为 {expected_width:.1f} mm')
+            for label, client in (
+                    ('抓杯', self.cup_reset), ('抓薯片', self.chips_reset),
+                    ('抓坩埚', self.crucible_reset)):
+                if not client.service_is_ready():
+                    continue
+                cleanup = self.wait(client.call_async(Trigger.Request()), 4.0)
+                if not cleanup.success:
+                    self.add_log(f'{label}任务场景未能完全清理：{cleanup.message}', 'WARN')
+            self.add_log('机械臂已恢复到记录的初始关节位姿，夹爪已完全张开。', 'WARN')
+            self.target_motion_previews.clear()
+            self.pickplace_previews.clear()
+            return {'message': '已恢复初始关节位姿并完全张开夹爪'}
+        finally:
+            self.pickplace_lock.release()
 
     def destroy_node(self):
         if (self.pickplace_state.get('running') or
@@ -2693,6 +2865,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.write_json(200, node.emergency_stop_all())
             if path == '/api/emergency-stop/reset':
                 return self.write_json(200, node.reset_emergency_stop())
+            if path == '/api/robot/restore-initial-pose':
+                return self.write_json(200, node.restore_initial_robot_pose())
             if path == '/api/mv/capture':
                 return self.write_json(200, node.capture_multi(body))
             if path == '/api/cloudclick':

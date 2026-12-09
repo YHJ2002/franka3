@@ -72,6 +72,7 @@ let targetMotionRevision = 0;
 let targetMotionPending = false;
 let cupGraspPending = false;
 let cupScanPending = false;
+let restorePosePending = false;
 let crucibleScanPending = false;
 const cupPhases = {
   WAIT_POSES: '待触发', SCENE: '准备 MoveIt 场景', PREGRASP: '移动到预抓取位姿',
@@ -433,6 +434,12 @@ function renderStatus() {
     $('global-estop-state').textContent = latched ?
       '机械臂和夹爪动作已锁定，急停请求已发送。' : '';
   }
+  const restorePose = $('restore-initial-pose');
+  if (restorePose) {
+    restorePose.disabled = restorePosePending || emergencyStopBlocksMotion() ||
+      !status.arm || !status.moveit || !status.recovery_available ||
+      status.task_active || status.pickplace_active || status.target_motion_active;
+  }
   if (status.pickplace_active) pickplaceExecuting = true;
   else if (status.pickplace && status.pickplace.finished) pickplaceExecuting = false;
   if ($('hand-width-readout')) {
@@ -785,7 +792,6 @@ function pickplaceAbortUi() {
 }
 
 async function resetEmergencyStop() {
-  if (!window.confirm('确认解除软件急停锁定？请先确认机械臂和夹爪已停止且周围安全。')) return;
   try {
     const result = await request('/api/emergency-stop/reset', {});
     status.emergency_stop_latched = false;
@@ -793,6 +799,21 @@ async function resetEmergencyStop() {
   } catch (error) {
     message(error.message, true);
   } finally {
+    renderStatus();
+  }
+}
+
+async function restoreInitialRobotPose() {
+  if (!window.confirm('将机械臂规划回已记录的初始关节位姿，并完全张开夹爪。若夹爪仍夹着物体，物体会被释放。继续？')) return;
+  restorePosePending = true;
+  renderStatus();
+  try {
+    const result = await request('/api/robot/restore-initial-pose', {});
+    message(result.message);
+  } catch (error) {
+    message(error.message, true);
+  } finally {
+    restorePosePending = false;
     renderStatus();
   }
 }
@@ -985,12 +1006,11 @@ function mount() {
         </section>
         <section class="side-section">
           <h2>坩埚抓取位姿</h2>
-          <p class="metadata">绕基座 Z 轴筛选 8 个夹爪方向，检查下降和携锅抬升路径。</p>
+          <p class="metadata">评估 4 个唯一夹持轴方向，分别检查两侧夹指净距及下降、闭合和抬升碰撞。</p>
           <p class="metadata" id="crucible-pose-state"></p>
         </section>
         <div class="button-row">
           <button type="button" id="crucible-clear">清除点位并恢复实时</button>
-          <button type="button" id="crucible-reset">复位抓取任务</button>
           <button type="button" id="crucible-start" class="primary" disabled>启动所选任务</button>
         </div>
       </form>`;
@@ -1006,7 +1026,6 @@ function mount() {
       refreshFrame();
       message('已恢复实时画面并清除坩埚点位');
     };
-    $('crucible-reset').onclick = resetCrucibleTask;
     for (const input of $('crucible-grasp-form').querySelectorAll('input[type="number"]')) {
       input.addEventListener('input', renderPoints);
     }
@@ -1480,8 +1499,10 @@ function renderCruciblePage() {
   const count = result && result.targets ? result.targets.length : 0;
   const selected = task.a && task.a.targetNumber ? `已选择坩埚 #${task.a.targetNumber}` :
     '尚未选择坩埚';
+  const scanMatches = Boolean(status.crucible_scan && result &&
+    status.crucible_scan.id === result.id);
   const unresolved = result && result.unresolved && result.unresolved.length;
-  $('crucible-scan-state').textContent = result ?
+  $('crucible-scan-state').textContent = result && scanMatches ?
     `已识别 ${count} 个候选 · ${selected}${unresolved ? ' · 有候选定位不可靠，请重新识别' : ''}` : '等待识别';
   const poseState = $('crucible-pose-state');
   if (poseState) poseState.textContent = task.a && task.a.xyz ?
@@ -1493,15 +1514,11 @@ function renderCruciblePage() {
     const phase = status.crucible_task && status.crucible_task.phase;
     const notReady = !status.arm || !status.moveit || !status.gripper ||
       !status.crucible_executor_ready || status.task_active ||
-      emergencyStopBlocksMotion() || (phase && phase !== 'WAIT_POSES');
-    start.disabled = missing || unresolved || !task.a?.targetNumber || crucibleScanPending || notReady;
-    start.textContent = '启动';
-  }
-  const reset = $('crucible-reset');
-  if (reset) {
-    const phase = status.crucible_task && status.crucible_task.phase;
-    reset.disabled = !status.crucible_reset_ready ||
+      emergencyStopBlocksMotion() ||
       (phase && !['WAIT_POSES', 'DONE', 'FAILED'].includes(phase));
+    start.disabled = missing || unresolved || !scanMatches ||
+      !task.a?.targetNumber || crucibleScanPending || notReady;
+    start.textContent = '启动';
   }
 }
 
@@ -1525,28 +1542,6 @@ async function startCrucibleTask() {
       image_frame: task.textResult?.id,
       placement_xyz: task.b && task.b.xyz || null,
     });
-  } catch (error) {
-    message(error.message, true);
-  } finally {
-    renderCruciblePage();
-  }
-}
-
-async function resetCrucibleTask() {
-  const button = $('crucible-reset');
-  if (!button || button.disabled) return;
-  button.disabled = true;
-  try {
-    const result = await request('/api/crucible/reset', {});
-    const task = tasks.crucible;
-    task.pickSequence++;
-    Object.assign(task, {frame: null, textResult: null, detection: null,
-      a: null, b: null, drafts: {}});
-    renderPoints();
-    renderCruciblePage();
-    refreshFrame();
-    overlay();
-    message(result.message || '坩埚抓取任务已复位');
   } catch (error) {
     message(error.message, true);
   } finally {
@@ -1807,17 +1802,8 @@ async function readDetection() {
   if ($('read-detection')) $('read-detection').disabled = true;
   try {
     message(`正在准备${targetLabel}识别…`);
-    const currentTask = target === 'chips' ? status.chips_task : status.cup_task;
-    const resetReady = target === 'chips' ? status.chips_reset_ready : status.cup_reset_ready;
-    let requestResult;
-    if (currentTask && resetReady &&
-        ['WAIT_POSES', 'DONE', 'FAILED'].includes(currentTask.phase)) {
-      message(`正在复位${targetLabel}抓取任务并重新识别…`);
-      requestResult = await request('/api/cup-grasp/reset', {target});
-    } else {
-      message(`正在刷新并识别${targetLabel}…`);
-      requestResult = await request('/api/cup-grasp/scan', {target});
-    }
+    message(`正在刷新并识别${targetLabel}…`);
+    const requestResult = await request('/api/cup-grasp/scan', {target});
     if (requestResult.request_id == null) {
       throw new Error(requestResult.scan_error || '任务已复位，但未能自动识别目标');
     }
@@ -2306,6 +2292,7 @@ window.addEventListener('resize', drawCloud);
 $('clear-event-log').onclick = () => $('event-log').replaceChildren();
 $('global-estop').onclick = emergencyStopAll;
 $('global-estop-reset').onclick = resetEmergencyStop;
+$('restore-initial-pose').onclick = restoreInitialRobotPose;
 mount();
 poll();
 refreshEventLog();

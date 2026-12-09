@@ -18,18 +18,17 @@ detection:
   min_projected_diagonal_m: 0.025
   max_projected_diagonal_m: 0.105
 grasp:
-  direction_count: 8
-  yaw_angles_deg: [0, 45, 90, 135, 180, 225, 270, 315]
+  direction_count: 4
+  yaw_angles_deg: [0, 45, 90, 135]
   pose_method: rgbd_ransac_circle_on_table
   table_z_hint_m: -0.030
   pregrasp_distance_m: 0.100
   lift_height_m: 0.100
   dense_scene_collision_check: true
-  scene_obstacle_margin_m: 0.008
+  scene_obstacle_margin_m: 0.0
   minimum_clearance_m: 0.010
   cartesian_max_step_m: 0.003
   revolute_jump_threshold_rad: 0.20
-  collision_check_descent_only: true
   pregrasp_joint_tolerance_rad: 0.005
   validated_path_start_tolerance_rad: 0.020
   # Conservative open Robotiq 2F-85 collision proxy in the calibrated TCP frame.

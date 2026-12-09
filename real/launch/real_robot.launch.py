@@ -123,6 +123,7 @@ def generate_launch_description():
             'gripper_close_mode': 'position',
             'grasp_direction_yaws_deg': '0,90,180,270',
             'scene_obstacles_json': '[]',
+            'attach_object_for_planning': 'false',
             'object_pose_topic': '/perception/cup_pose',
             'pregrasp_topic': '/grasp/pregrasp_pose',
             'grasp_topic': '/grasp/grasp_pose',
@@ -251,8 +252,6 @@ def generate_launch_description():
             'grasp_direction_yaws_deg': ','.join(
                 str(value) for value in crucible_grasp['yaw_angles_deg']),
             'full_cartesian_grasp_evaluation': 'true',
-            'collision_check_descent_only': str(
-                crucible_grasp['collision_check_descent_only']).lower(),
             'gripper_collision_boxes_json': json.dumps(
                 crucible_grasp['gripper_collision_boxes_tcp']),
             'minimum_grasp_clearance_m': str(crucible_grasp['minimum_clearance_m']),

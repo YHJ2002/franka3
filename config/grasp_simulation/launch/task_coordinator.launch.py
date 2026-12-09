@@ -45,10 +45,10 @@ def generate_launch_description():
         DeclareLaunchArgument('grasp_direction_yaws_deg', default_value='0,90,180,270'),
         DeclareLaunchArgument('scene_obstacles_json', default_value='[]'),
         DeclareLaunchArgument('full_cartesian_grasp_evaluation', default_value='false'),
-        DeclareLaunchArgument('collision_check_descent_only', default_value='false'),
+        DeclareLaunchArgument('attach_object_for_planning', default_value='true'),
         DeclareLaunchArgument('gripper_collision_boxes_json', default_value='[]'),
         DeclareLaunchArgument('minimum_grasp_clearance_m', default_value='0.010'),
-        DeclareLaunchArgument('scene_obstacle_margin_m', default_value='0.008'),
+        DeclareLaunchArgument('scene_obstacle_margin_m', default_value='0.0'),
         DeclareLaunchArgument('cartesian_path_max_step_m', default_value='0.005'),
         DeclareLaunchArgument('cartesian_revolute_jump_threshold_rad', default_value='0.5'),
         DeclareLaunchArgument('pregrasp_joint_tolerance_rad', default_value='0.02'),
@@ -109,8 +109,8 @@ def generate_launch_description():
                     LaunchConfiguration('scene_obstacles_json'), value_type=str),
                 'full_cartesian_grasp_evaluation': ParameterValue(
                     LaunchConfiguration('full_cartesian_grasp_evaluation'), value_type=bool),
-                'collision_check_descent_only': ParameterValue(
-                    LaunchConfiguration('collision_check_descent_only'), value_type=bool),
+                'attach_object_for_planning': ParameterValue(
+                    LaunchConfiguration('attach_object_for_planning'), value_type=bool),
                 'gripper_collision_boxes_json': ParameterValue(
                     LaunchConfiguration('gripper_collision_boxes_json'), value_type=str),
                 'minimum_grasp_clearance_m': ParameterValue(
