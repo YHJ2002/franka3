@@ -79,6 +79,8 @@ def generate_launch_description():
         ]),
         parameters=[{
             'use_sim_time': ParameterValue(use_sim_time, value_type=bool),
+            'cup_height': ParameterValue(cup_height, value_type=float),
+            'cup_radius': ParameterValue(cup_radius, value_type=float),
         }],
         remappings=[
             ('mask', '/perception/cup_mask'),

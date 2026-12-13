@@ -42,7 +42,7 @@ class CupPoseEstimator : public rclcpp::Node {
     target_frame_ = declare_parameter<std::string>("target_frame", "fr3_link0");
     cup_height_ = declare_parameter<double>("cup_height", 0.0566667);
     cup_radius_ = declare_parameter<double>("cup_radius", 0.0266667);
-    plane_distance_threshold_ = declare_parameter<double>("plane_distance_threshold", 0.012);
+    plane_distance_threshold_ = declare_parameter<double>("plane_distance_threshold", 0.006);
     min_mask_points_ = declare_parameter<int>("min_mask_points", 40);
 
     cup_pose_pub_ = create_publisher<geometry_msgs::msg::PoseStamped>("cup_pose", 10);
@@ -90,8 +90,69 @@ class CupPoseEstimator : public rclcpp::Node {
     if (fx <= 0.0 || fy <= 0.0) {
       return false;
     }
-    point.x = static_cast<float>((u - cx) * depth / fx);
-    point.y = static_cast<float>((v - cy) * depth / fy);
+    const double x_distorted = (u - cx) / fx;
+    const double y_distorted = (v - cy) / fy;
+    double x = x_distorted;
+    double y = y_distorted;
+    const auto& d = info.d;
+    if (info.distortion_model == "plumb_bob" ||
+        info.distortion_model == "rational_polynomial") {
+      if (!d.empty()) {
+        const double k1 = d[0];
+        const double k2 = d.size() > 1 ? d[1] : 0.0;
+        const double p1 = d.size() > 2 ? d[2] : 0.0;
+        const double p2 = d.size() > 3 ? d[3] : 0.0;
+        const double k3 = d.size() > 4 ? d[4] : 0.0;
+        const double k4 = d.size() > 5 ? d[5] : 0.0;
+        const double k5 = d.size() > 6 ? d[6] : 0.0;
+        const double k6 = d.size() > 7 ? d[7] : 0.0;
+        for (int iteration = 0; iteration < 8; ++iteration) {
+          const double r2 = x * x + y * y;
+          const double r4 = r2 * r2;
+          const double r6 = r4 * r2;
+          const double numerator = 1.0 + k1 * r2 + k2 * r4 + k3 * r6;
+          const double denominator = 1.0 + k4 * r2 + k5 * r4 + k6 * r6;
+          const double radial = numerator / denominator;
+          if (!std::isfinite(radial) || std::abs(radial) < 1e-9) {
+            return false;
+          }
+          const double tangential_x = 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x);
+          const double tangential_y = p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y;
+          x = (x_distorted - tangential_x) / radial;
+          y = (y_distorted - tangential_y) / radial;
+        }
+      }
+    } else if (info.distortion_model == "equidistant") {
+      if (d.size() < 4) {
+        return false;
+      }
+      const double distorted_radius = std::hypot(x_distorted, y_distorted);
+      if (distorted_radius > 1e-12) {
+        const double k1 = d[0], k2 = d[1], k3 = d[2], k4 = d[3];
+        double theta = distorted_radius;
+        for (int iteration = 0; iteration < 8; ++iteration) {
+          const double t2 = theta * theta;
+          const double t4 = t2 * t2;
+          const double t6 = t4 * t2;
+          const double t8 = t4 * t4;
+          const double value = theta * (1.0 + k1 * t2 + k2 * t4 + k3 * t6 + k4 * t8)
+                               - distorted_radius;
+          const double derivative = 1.0 + 3.0 * k1 * t2 + 5.0 * k2 * t4 +
+                                    7.0 * k3 * t6 + 9.0 * k4 * t8;
+          if (!std::isfinite(derivative) || std::abs(derivative) < 1e-9) {
+            return false;
+          }
+          theta -= value / derivative;
+        }
+        const double scale = std::tan(theta) / distorted_radius;
+        x = x_distorted * scale;
+        y = y_distorted * scale;
+      }
+    } else if (!d.empty()) {
+      return false;
+    }
+    point.x = static_cast<float>(x * depth);
+    point.y = static_cast<float>(y * depth);
     point.z = depth;
     return finite_point(point);
   }
@@ -252,7 +313,9 @@ class CupPoseEstimator : public rclcpp::Node {
     circle_fit.setModelType(pcl::SACMODEL_CIRCLE2D);
     circle_fit.setMethodType(pcl::SAC_RANSAC);
     circle_fit.setDistanceThreshold(0.003);
-    circle_fit.setRadiusLimits(cup_radius_ * 0.65, cup_radius_ * 1.35);
+    // The cup is tapered, so the visible middle-wall cross-section can be
+    // appreciably smaller than the configured mouth radius.
+    circle_fit.setRadiusLimits(cup_radius_ * 0.50, cup_radius_ * 1.35);
     circle_fit.setMaxIterations(200);
     circle_fit.setInputCloud(cup_cross_section);
     pcl::PointIndices circle_inliers;

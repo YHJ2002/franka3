@@ -12,6 +12,7 @@ def generate_launch_description():
         DeclareLaunchArgument('pregrasp_distance', default_value='0.12'),
         DeclareLaunchArgument('lift_height', default_value='0.10'),
         DeclareLaunchArgument('cup_height', default_value='0.0566667'),
+        DeclareLaunchArgument('grasp_height_offset', default_value='0.0'),
         DeclareLaunchArgument('node_name', default_value='grasp_pose_generator'),
         DeclareLaunchArgument('cup_pose_topic', default_value='/perception/cup_pose'),
         DeclareLaunchArgument('pregrasp_topic', default_value='/grasp/pregrasp_pose'),
@@ -37,6 +38,8 @@ def generate_launch_description():
                     LaunchConfiguration('lift_height'), value_type=float),
                 'cup_height': ParameterValue(
                     LaunchConfiguration('cup_height'), value_type=float),
+                'grasp_height_offset': ParameterValue(
+                    LaunchConfiguration('grasp_height_offset'), value_type=float),
             }],
             output='screen',
         ),

@@ -1204,10 +1204,6 @@ class Console(Node):
                     'gripper_close_mode': gripper['mode'],
                     'require_object_contact_feedback': bool(
                         gripper['require_contact_feedback']),
-                    'object_contact_min_width': diameter - float(
-                        gripper['contact_tolerance_m']),
-                    'object_contact_max_width': diameter + float(
-                        gripper['contact_tolerance_m']),
                     'grasp_direction_yaws_deg': ','.join(
                         str(value) for value in grasp['yaw_angles_deg']),
                     'scene_obstacles_json': json.dumps(obstacles),
@@ -1249,6 +1245,8 @@ class Console(Node):
                 set_parameters(self.crucible_pose_parameters, {
                     'cup_height': height,
                     'pregrasp_distance': float(grasp['pregrasp_distance_m']),
+                    'grasp_height_offset': float(
+                        size['grasp_height_above_table_m']) - height * 0.5,
                 }, '坩埚位姿生成器')
                 set_parameters(self.crucible_parameters, parameters, '坩埚抓取执行器')
 
@@ -2519,6 +2517,40 @@ class Console(Node):
                 self.add_log(f'{label}执行器尚未恢复：{last_message}', 'WARN')
         return errors
 
+    def _clear_grasp_scenes_before_recovery(self):
+        executors = (
+            ('抓杯', self.cup_reset, 'cup_task'),
+            ('抓薯片', self.chips_reset, 'chips_task'),
+            ('抓坩埚', self.crucible_reset, 'crucible_task'),
+        )
+        for label, client, task_key in executors:
+            if not client.service_is_ready():
+                continue
+            retry_deadline = time.monotonic() + 8.0
+            while True:
+                response = self.wait(client.call_async(Trigger.Request()), 4.0)
+                if response.success:
+                    break
+                if ('仍在清理' not in response.message or
+                        time.monotonic() >= retry_deadline):
+                    raise Unavailable(f'{label}规划场景清理失败：{response.message}')
+                time.sleep(0.1)
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                with self.lock:
+                    task_entry = getattr(self, task_key)
+                    task = task_entry[1] if task_entry else None
+                    task_age = time.monotonic() - task_entry[0] if task_entry else math.inf
+                if task is not None and task_age < 2.0:
+                    reason = str(task.get('reason', ''))
+                    if '清理上次抓取场景失败' in reason:
+                        raise Unavailable(f'{label}规划场景清理失败：{reason}')
+                    if task.get('phase') == 'WAIT_POSES' and '正在清理' not in reason:
+                        break
+                time.sleep(0.05)
+            else:
+                raise Unavailable(f'{label}规划场景清理超时，暂不执行恢复轨迹')
+
     def restore_initial_robot_pose(self):
         with self.lock:
             if self.emergency_stop_latched:
@@ -2541,6 +2573,11 @@ class Console(Node):
                 raise Unavailable('MoveIt 规划或机械臂轨迹接口离线')
             if not self.hand_move.server_is_ready():
                 raise Unavailable('Robotiq 张开动作接口离线')
+
+            self._clear_grasp_scenes_before_recovery()
+            state = self.status()
+            if state['task_active'] or state['pickplace_active'] or state['target_motion_active']:
+                raise Unavailable('抓取或运动任务仍在执行，等待场景清理完成后再恢复')
 
             request = GetMotionPlan.Request()
             plan = request.motion_plan_request
@@ -2600,14 +2637,6 @@ class Console(Node):
                 raise Unavailable(
                     f'恢复位姿已完成，但夹爪只张开到 {opened_width:.1f} mm，'
                     f'目标为 {expected_width:.1f} mm')
-            for label, client in (
-                    ('抓杯', self.cup_reset), ('抓薯片', self.chips_reset),
-                    ('抓坩埚', self.crucible_reset)):
-                if not client.service_is_ready():
-                    continue
-                cleanup = self.wait(client.call_async(Trigger.Request()), 4.0)
-                if not cleanup.success:
-                    self.add_log(f'{label}任务场景未能完全清理：{cleanup.message}', 'WARN')
             self.add_log('机械臂已恢复到记录的初始关节位姿，夹爪已完全张开。', 'WARN')
             self.target_motion_previews.clear()
             self.pickplace_previews.clear()
@@ -2880,7 +2909,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_request(self, method):
         try:
-            if self.headers.get('Host') not in self.server.allowed_hosts:
+            try:
+                request_host = urlsplit(
+                    f"//{self.headers.get('Host', '')}").hostname
+            except ValueError:
+                request_host = None
+            if request_host not in {'127.0.0.1', 'localhost', '::1'}:
                 return self.write_json(403, {'error': '控制台仅接受本机地址'})
             self.dispatch(method)
         except Unavailable as exc:
@@ -2927,7 +2961,6 @@ def main():
         with ThreadingHTTPServer(('127.0.0.1', args.port), Handler) as server:
             server.node = node
             port = server.server_port
-            server.allowed_hosts = {f'127.0.0.1:{port}', f'localhost:{port}'}
             spinner = threading.Thread(target=spin, daemon=True)
             spinner.start()
             url = f'http://127.0.0.1:{port}'

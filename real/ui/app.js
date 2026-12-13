@@ -34,7 +34,8 @@ const cupPlacementDefaults = {x: 514, y: -111, z: 100};
 const tasks = Object.fromEntries(
   ['live', 'motion', 'detect', 'crucible', 'deformable', 'cup'].map(name => [
     name, { mode: 'a', camera: 'fixed', a: null, b: null, drafts: {}, frame: null, detection: null, pickSequence: 0,
-      operation: name === 'crucible' ? 'return' : 'both', size: 'small',
+      operation: name === 'crucible' ? 'return' : 'both',
+      size: name === 'crucible' ? 'large' : 'small',
       textResult: null, locateSequence: 0, textSource: 'rs',
       phrase: name === 'crucible' ? 'ceramic crucible' : name === 'live' ? 'the object on the table' : '' },
   ])
@@ -993,7 +994,7 @@ function mount() {
         </section>
         <label class="field">坩埚型号<select id="crucible-size">
           <option value="small">小坩埚 · Ø53 × H45 mm</option>
-          <option value="large">大坩埚 · Ø64 × H60 mm</option>
+          <option value="large" selected>大坩埚 · Ø64 × H60 mm</option>
         </select></label>
         ${coordinateFields('a', '抓取目标 A', true)}
         ${coordinateFields('b', '放置中心 B', false)}

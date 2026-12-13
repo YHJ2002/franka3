@@ -18,6 +18,7 @@ class GraspPoseGenerator(Node):
         self.declare_parameter('pregrasp_distance', 0.12)
         self.declare_parameter('lift_height', 0.10)
         self.declare_parameter('cup_height', 0.0566667)
+        self.declare_parameter('grasp_height_offset', 0.0)
         self.declare_parameter('up_x', 0.0)
         self.declare_parameter('up_y', 0.0)
         self.declare_parameter('up_z', 1.0)
@@ -69,11 +70,12 @@ class GraspPoseGenerator(Node):
              pose.pose.orientation.z, pose.pose.orientation.w) = orientation
             return pose
 
+        grasp_offset = float(self.get_parameter('grasp_height_offset').value)
+        grasp = target(grasp_offset)
         pregrasp = target(
             float(self.get_parameter('cup_height').value) * 0.5 +
             float(self.get_parameter('pregrasp_distance').value))
-        grasp = target(0.0)
-        lift = target(float(self.get_parameter('lift_height').value))
+        lift = target(grasp_offset + float(self.get_parameter('lift_height').value))
         self.pregrasp_pub.publish(pregrasp)
         self.grasp_pub.publish(grasp)
         self.lift_pub.publish(lift)

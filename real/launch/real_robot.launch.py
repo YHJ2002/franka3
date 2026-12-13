@@ -118,10 +118,8 @@ def generate_launch_description():
             'collision_object_id': 'plastic_cup',
             'table_collision_id': 'work_table_top',
             'require_object_contact_feedback': 'false',
-            'object_contact_min_width': '0.0',
-            'object_contact_max_width': '0.0',
             'gripper_close_mode': 'position',
-            'grasp_direction_yaws_deg': '0,90,180,270',
+            'grasp_direction_yaws_deg': '-45,-22.5,0,22.5,45,67.5,90,112.5',
             'scene_obstacles_json': '[]',
             'attach_object_for_planning': 'false',
             'object_pose_topic': '/perception/cup_pose',
@@ -201,6 +199,9 @@ def generate_launch_description():
             'grasp_variant': 'real',
             'use_sim_time': 'false',
             'cup_height': str(default_crucible['height_m']),
+            'grasp_height_offset': str(
+                default_crucible['grasp_height_above_table_m'] -
+                default_crucible['height_m'] * 0.5),
             'pregrasp_distance': str(crucible_grasp['pregrasp_distance_m']),
             'lift_height': str(crucible_grasp['lift_height_m']),
             'node_name': 'crucible_grasp_pose_generator',
@@ -243,10 +244,6 @@ def generate_launch_description():
             'collision_object_id': 'selected_crucible',
             'table_collision_id': 'work_table_top',
             'require_object_contact_feedback': 'true',
-            'object_contact_min_width': str(
-                default_crucible['diameter_m'] - crucible_grasp['gripper']['contact_tolerance_m']),
-            'object_contact_max_width': str(
-                default_crucible['diameter_m'] + crucible_grasp['gripper']['contact_tolerance_m']),
             'gripper_close_mode': crucible_grasp['gripper']['mode'],
             'scene_obstacles_json': '[]',
             'grasp_direction_yaws_deg': ','.join(

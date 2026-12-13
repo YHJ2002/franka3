@@ -72,15 +72,14 @@ class CupGraspExecutor(Node):
         self.declare_parameter('collision_object_id', 'plastic_cup')
         self.declare_parameter('table_collision_id', 'work_table_top')
         self.declare_parameter('require_object_contact_feedback', False)
-        self.declare_parameter('object_contact_min_width', 0.0)
-        self.declare_parameter('object_contact_max_width', 0.0)
         self.declare_parameter('gripper_close_mode', 'position')
-        self.declare_parameter('grasp_direction_yaws_deg', '0,90,180,270')
+        self.declare_parameter(
+            'grasp_direction_yaws_deg', '-45,-22.5,0,22.5,45,67.5,90,112.5')
         self.declare_parameter('scene_obstacles_json', '[]')
         self.declare_parameter('full_cartesian_grasp_evaluation', False)
         self.declare_parameter('attach_object_for_planning', True)
         self.declare_parameter('gripper_collision_boxes_json', '[]')
-        self.declare_parameter('minimum_grasp_clearance_m', 0.010)
+        self.declare_parameter('minimum_grasp_clearance_m', 0.005)
         self.declare_parameter('scene_obstacle_margin_m', 0.0)
         self.declare_parameter('cartesian_path_max_step_m', 0.005)
         self.declare_parameter('cartesian_revolute_jump_threshold_rad', 0.5)
@@ -768,13 +767,7 @@ class CupGraspExecutor(Node):
                                if value.strip()]
             if not configured_yaws or not all(math.isfinite(value) for value in configured_yaws):
                 raise ValueError('candidate yaw angles must be finite and non-empty')
-            if self.get_parameter('object_name').value == 'crucible':
-                # A parallel-jaw gripper has the same closing axis after a 180 degree yaw.
-                # Always evaluate the four canonical crucible axes, even when an old
-                # launch file still passes the former eight-angle list.
-                yaw_degrees = (0.0, 45.0, 90.0, 135.0)
-            else:
-                yaw_degrees = configured_yaws
+            yaw_degrees = configured_yaws
             yaws = tuple(math.radians(value) for value in yaw_degrees)
         except ValueError as exc:
             self._stop(f'Invalid grasp direction candidates: {exc}')
@@ -782,7 +775,14 @@ class CupGraspExecutor(Node):
         for yaw in yaws:
             yaw_q = [0.0, 0.0, math.sin(yaw * 0.5), math.cos(yaw * 0.5)]
             grasp = copy.deepcopy(base)
-            q = self._quaternion_product(yaw_q, base_q)
+            # Direction candidates use the tool-orientation convention shown in
+            # the workbench. Convert that displayed target back into the TCP
+            # frame before planning, since the UI applies tcp_q to current_pose.
+            display_q = self._quaternion_product(yaw_q, base_q)
+            tcp_q = [float(self.get_parameter(f'tcp_q{axis}').value)
+                     for axis in ('x', 'y', 'z', 'w')]
+            tcp_inverse = [-tcp_q[0], -tcp_q[1], -tcp_q[2], tcp_q[3]]
+            q = self._quaternion_product(display_q, tcp_inverse)
             (grasp.pose.orientation.x, grasp.pose.orientation.y,
              grasp.pose.orientation.z, grasp.pose.orientation.w) = q
             pregrasp = copy.deepcopy(self.poses['pregrasp'])
@@ -1172,8 +1172,6 @@ class CupGraspExecutor(Node):
         return score
 
     def _candidate_yaw_degrees(self):
-        if self.get_parameter('object_name').value == 'crucible':
-            return (0.0, 45.0, 90.0, 135.0)[self.grasp_candidate_index]
         values = [float(value.strip()) for value in
                   str(self.get_parameter('grasp_direction_yaws_deg').value).split(',')
                   if value.strip()]
@@ -1700,25 +1698,11 @@ class CupGraspExecutor(Node):
                 raise RuntimeError('夹爪反馈开口不是有限数值')
             if not result.reached_goal:
                 actual_width_mm = result.position * 1000
-                shape = str(self.get_parameter('collision_shape').value)
-                if shape == 'box':
-                    nominal_contact_width = float(self.get_parameter('object_width').value)
-                elif shape == 'cylinder':
-                    nominal_contact_width = 2.0 * float(self.get_parameter('cup_radius').value)
-                else:
-                    nominal_contact_width = 0.0
-                contact_min = float(self.get_parameter('object_contact_min_width').value)
-                contact_max = float(self.get_parameter('object_contact_max_width').value)
-                if not (0.0 < contact_min < contact_max):
-                    contact_min = nominal_contact_width - 0.015
-                    contact_max = nominal_contact_width + 0.003
                 contact_feedback = (
                     not self.get_parameter('require_object_contact_feedback').value or
                     result.effort > 0.0)
                 expected_object_contact = (
-                    action == 'close' and result.stalled and
-                    nominal_contact_width > 0.0 and contact_min <= result.position <= contact_max and
-                    contact_feedback)
+                    action == 'close' and result.stalled and contact_feedback)
                 if expected_object_contact:
                     self.get_logger().info(
                         f'Robotiq confirmed closing contact at {actual_width_mm:.1f} mm; '
@@ -1727,21 +1711,13 @@ class CupGraspExecutor(Node):
                     if (action == 'close' and
                             self.get_parameter('require_object_contact_feedback').value and
                             not contact_feedback):
-                        if (contact_min <= result.position <= contact_max):
-                            contact_range = (
-                                f'within expected {contact_min * 1000:.1f}–'
-                                f'{contact_max * 1000:.1f} mm contact range')
-                        else:
-                            contact_range = (
-                                f'outside expected {contact_min * 1000:.1f}–'
-                                f'{contact_max * 1000:.1f} mm contact range')
                         raise RuntimeError(
-                            f'gripper stopped at {actual_width_mm:.1f} mm, {contact_range}, '
-                            f'but the adapter reported no Robotiq closing-contact feedback '
+                            f'gripper stopped at {actual_width_mm:.1f} mm, but the adapter '
+                            f'reported no Robotiq closing-contact feedback '
                             f'(effort={result.effort:.2f}); refusing to treat this as a grasp')
                     raise RuntimeError(
-                        f'gripper stopped at {actual_width_mm:.1f} mm outside the '
-                        'configured object-contact range')
+                        f'gripper stopped at {actual_width_mm:.1f} mm without confirmed '
+                        'closing contact')
                 else:
                     raise RuntimeError(
                         f'gripper did not reach the requested opening '

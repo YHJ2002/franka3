@@ -185,8 +185,8 @@ OBJECT_CONFIGS: dict[str, ObjectConfig] = {
     ),
     "crucible": ObjectConfig(
         text_prompt     = "white ceramic crucible",
-        box_threshold   = 0.5,
-        text_threshold  = 0.5,
+        box_threshold   = 0.4, 
+        text_threshold  = 0.35,
         grasp_top_ratio = 1.0,
         #instances       = 8,
     ),

@@ -39,15 +39,15 @@ def generate_launch_description():
         DeclareLaunchArgument('collision_object_id', default_value='plastic_cup'),
         DeclareLaunchArgument('table_collision_id', default_value='work_table_top'),
         DeclareLaunchArgument('require_object_contact_feedback', default_value='false'),
-        DeclareLaunchArgument('object_contact_min_width', default_value='0.0'),
-        DeclareLaunchArgument('object_contact_max_width', default_value='0.0'),
         DeclareLaunchArgument('gripper_close_mode', default_value='position'),
-        DeclareLaunchArgument('grasp_direction_yaws_deg', default_value='0,90,180,270'),
+        DeclareLaunchArgument(
+            'grasp_direction_yaws_deg',
+            default_value='-45,-22.5,0,22.5,45,67.5,90,112.5'),
         DeclareLaunchArgument('scene_obstacles_json', default_value='[]'),
         DeclareLaunchArgument('full_cartesian_grasp_evaluation', default_value='false'),
         DeclareLaunchArgument('attach_object_for_planning', default_value='true'),
         DeclareLaunchArgument('gripper_collision_boxes_json', default_value='[]'),
-        DeclareLaunchArgument('minimum_grasp_clearance_m', default_value='0.010'),
+        DeclareLaunchArgument('minimum_grasp_clearance_m', default_value='0.005'),
         DeclareLaunchArgument('scene_obstacle_margin_m', default_value='0.0'),
         DeclareLaunchArgument('cartesian_path_max_step_m', default_value='0.005'),
         DeclareLaunchArgument('cartesian_revolute_jump_threshold_rad', default_value='0.5'),
@@ -99,10 +99,6 @@ def generate_launch_description():
                 'table_collision_id': LaunchConfiguration('table_collision_id'),
                 'require_object_contact_feedback': ParameterValue(
                     LaunchConfiguration('require_object_contact_feedback'), value_type=bool),
-                'object_contact_min_width': ParameterValue(
-                    LaunchConfiguration('object_contact_min_width'), value_type=float),
-                'object_contact_max_width': ParameterValue(
-                    LaunchConfiguration('object_contact_max_width'), value_type=float),
                 'gripper_close_mode': LaunchConfiguration('gripper_close_mode'),
                 'grasp_direction_yaws_deg': LaunchConfiguration('grasp_direction_yaws_deg'),
                 'scene_obstacles_json': ParameterValue(
