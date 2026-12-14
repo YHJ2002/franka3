@@ -50,6 +50,7 @@ class CupGraspExecutor(Node):
         super().__init__('cup_grasp_executor')
         self.declare_parameter('auto_start', False)
         self.declare_parameter('return_to_start', False)
+        self.declare_parameter('return_joint_positions_json', '')
         self.declare_parameter('pose_timeout_seconds', 300.0)
         self.declare_parameter('manual_place_enabled', False)
         self.declare_parameter('manual_place_x', 0.0)
@@ -484,7 +485,19 @@ class CupGraspExecutor(Node):
             self._configure_placement_pose()
         if (self.place_enabled or
                 self.get_parameter('return_to_start').value):
-            self.return_joint_positions = self._fresh_joint_positions()
+            configured_positions = str(
+                self.get_parameter('return_joint_positions_json').value).strip()
+            if configured_positions:
+                parsed_positions = json.loads(configured_positions)
+                if (not isinstance(parsed_positions, dict) or
+                        any(name not in parsed_positions or
+                            not math.isfinite(float(parsed_positions[name]))
+                            for name in ARM_JOINT_NAMES)):
+                    raise ValueError('保存的初始关节姿态无效')
+                self.return_joint_positions = {
+                    name: float(parsed_positions[name]) for name in ARM_JOINT_NAMES}
+            else:
+                self.return_joint_positions = self._fresh_joint_positions()
             initial_positions = ', '.join(
                 f'{self.return_joint_positions[name]:.3f}' for name in ARM_JOINT_NAMES)
             self.get_logger().info(

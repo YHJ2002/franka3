@@ -10,6 +10,7 @@ def generate_launch_description():
         DeclareLaunchArgument('use_sim_time', default_value='false'),
         DeclareLaunchArgument('auto_start', default_value='false'),
         DeclareLaunchArgument('return_to_start', default_value='false'),
+        DeclareLaunchArgument('return_joint_positions_json', default_value=''),
         DeclareLaunchArgument('pose_timeout_seconds', default_value='300.0'),
         DeclareLaunchArgument('joint_state_topic', default_value='/franka/joint_states'),
         DeclareLaunchArgument('return_joint_tolerance', default_value='0.02'),
@@ -70,6 +71,8 @@ def generate_launch_description():
                     LaunchConfiguration('auto_start'), value_type=bool),
                 'return_to_start': ParameterValue(
                     LaunchConfiguration('return_to_start'), value_type=bool),
+                'return_joint_positions_json': ParameterValue(
+                    LaunchConfiguration('return_joint_positions_json'), value_type=str),
                 'pose_timeout_seconds': ParameterValue(
                     LaunchConfiguration('pose_timeout_seconds'), value_type=float),
                 'manual_place_enabled': False,

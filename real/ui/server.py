@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+import copy
 import json
 import math
 import os
@@ -30,14 +31,23 @@ from control_msgs.action import FollowJointTrajectory, GripperCommand
 from cv_bridge import CvBridge, CvBridgeError
 from geometry_msgs.msg import PoseStamped
 from moveit_msgs.msg import (
+    AttachedCollisionObject,
     BoundingVolume,
+    CollisionObject,
     Constraints,
     JointConstraint,
     OrientationConstraint,
+    PlanningSceneComponents,
     PositionConstraint,
     RobotState,
 )
-from moveit_msgs.srv import GetCartesianPath, GetMotionPlan, GetPositionFK
+from moveit_msgs.srv import (
+    ApplyPlanningScene,
+    GetCartesianPath,
+    GetMotionPlan,
+    GetPlanningScene,
+    GetPositionFK,
+)
 from rclpy.action import ActionClient
 from rclpy.duration import Duration
 from rclpy.executors import ExternalShutdownException
@@ -164,17 +174,21 @@ def rotation_matrix(q):
 
 
 class Console(Node):
-    def __init__(self, config):
+    def __init__(self, config, crucible_vision_mode='dual'):
         super().__init__('franka_web_console')
         camera = config['camera']
         wrist = config.get('wrist_camera')
         self.gripper_config = config['gripper']
         self.tcp_config = config['workcell'].get('tcp_and_payload')
+        self.moveit_config = config.get('moveit', {})
         self.cup_config = config['workcell']['cup_geometry']
         chips_profile_path = PACKAGE_DIR / 'config' / 'chips_grasp.yaml'
         self.chips_config = yaml.safe_load(chips_profile_path.read_text(encoding='utf-8'))
         crucible_profile_path = PACKAGE_DIR / 'config' / 'crucible_grasp.yaml'
         self.crucible_config = yaml.safe_load(crucible_profile_path.read_text(encoding='utf-8'))
+        if crucible_vision_mode not in ('single', 'dual'):
+            raise ValueError('坩埚视觉模式必须是 single 或 dual')
+        self.crucible_vision_mode = crucible_vision_mode
         self.bridge = CvBridge()
         self.frames = deque(maxlen=75)
         self.wrist_frames = deque(maxlen=8)
@@ -206,6 +220,9 @@ class Console(Node):
         self.emergency_stop_operation_lock = threading.Lock()
         self.cup_scan = None
         self.crucible_scan = None
+        self.crucible_localization = {
+            'mode': crucible_vision_mode, 'state': 'idle', 'objects': [], 'error': None,
+        }
         self.chips_scan = None
         self.joints = None
         self.recovery_joint_positions = None
@@ -289,6 +306,10 @@ class Console(Node):
         self.planner = self.create_client(GetMotionPlan, '/plan_kinematic_path')
         self.cartesian_planner = self.create_client(GetCartesianPath, '/compute_cartesian_path')
         self.forward_kinematics = self.create_client(GetPositionFK, '/compute_fk')
+        self.apply_planning_scene = self.create_client(
+            ApplyPlanningScene, '/apply_planning_scene')
+        self.get_planning_scene = self.create_client(
+            GetPlanningScene, '/get_planning_scene')
         self.add_log('FR3 工作台服务已启动')
 
     def add_log(self, message, level='INFO', source='ui'):
@@ -383,6 +404,11 @@ class Console(Node):
             setattr(self, f'{target}_task', (time.monotonic(), state))
             if state['phase'] != 'WAIT_POSES':
                 setattr(self, f'{target}_start_requested', False)
+            if target == 'crucible' and state['phase'] == 'DONE':
+                self.crucible_localization.update({'state': 'completed', 'error': None})
+            elif (target == 'crucible' and state['phase'] == 'FAILED' and
+                  self.crucible_localization.get('state') == 'grasping'):
+                self.crucible_localization.update({'state': 'refined', 'error': None})
             if target == 'crucible' and state['phase'] == 'DONE':
                 self.crucible_scan = None
             run = getattr(self, f'{target}_run')
@@ -823,6 +849,7 @@ class Console(Node):
             cup_scan = self.cup_scan
             chips_scan = self.chips_scan
             crucible_scan = self.crucible_scan
+            crucible_localization = json.loads(json.dumps(self.crucible_localization))
         cup_state = cup_task[1] if cup_task and now - cup_task[0] < 2 else None
         chips_state = chips_task[1] if chips_task and now - chips_task[0] < 2 else None
         crucible_state = (crucible_task[1]
@@ -850,7 +877,9 @@ class Console(Node):
                 'arm': bool(joint_state and now - joint_state[0] < 2),
                 'moveit': self.planner.service_is_ready(), 'gripper': self.hand.server_is_ready(),
                 'gripper_move': self.hand_move.server_is_ready(),
-                'task_active': cup_active or chips_active or crucible_active,
+                'task_active': (cup_active or chips_active or crucible_active or
+                                crucible_localization.get('state') in
+                                ('observing', 'starting', 'refined')),
                 'cup_task': cup_state,
                 'chips_task': chips_state,
                 'crucible_task': crucible_state,
@@ -867,6 +896,8 @@ class Console(Node):
                 'cup_scan': cup_scan_state,
                 'chips_scan': chips_scan_state,
                 'crucible_scan': crucible_scan_state,
+                'crucible_vision_mode': self.crucible_vision_mode,
+                'crucible_localization': crucible_localization,
                 'cup_defaults': {
                     'height_mm': float(self.cup_config['height_m']) * 1000,
                     'diameter_mm': float(self.cup_config['diameter_m']) * 1000,
@@ -971,10 +1002,21 @@ class Console(Node):
         return {'request_id': request_id, 'state': 'queued',
                 'message': f'已请求下一帧固定相机画面进行{target_label}检测'}
 
-    def _locate_crucible_candidates(self, candidates, frame):
+    def _locate_crucible_candidates(self, candidates, frame, base_from_camera=None):
         if not candidates:
             return [], []
-        rotation, translation = self.transform(frame)
+        if base_from_camera is None:
+            if frame.get('camera') == 'wrist':
+                base_from_camera = self.camera_to_base('wrist', frame)
+                if base_from_camera is None:
+                    raise Unavailable('腕部相机图像时间戳缺少有效的手眼变换')
+            else:
+                rotation, translation = self.transform(frame)
+                base_from_camera = np.eye(4)
+                base_from_camera[:3, :3] = rotation
+                base_from_camera[:3, 3] = translation
+        rotation = np.asarray(base_from_camera[:3, :3], dtype=float)
+        translation = np.asarray(base_from_camera[:3, 3], dtype=float)
         camera = (frame['k'], frame['d'], frame['model'], rotation, translation)
         depth = frame['depth']
         detection = self.crucible_config['detection']
@@ -1049,23 +1091,16 @@ class Console(Node):
             item['number'] = number
         return accepted, unresolved
 
-    def scan_crucibles(self):
-        status = self.status()
-        if status['task_active'] or status['pickplace_active']:
-            raise Unavailable('当前有抓取任务正在执行，不能识别坩埚')
-        if not status['camera']:
-            raise Unavailable('固定相机没有新鲜 RGB-D 画面')
+    def _detect_crucibles_in_frame(self, frame):
         detection = self.crucible_config['detection']
-        with self.lock:
-            self.crucible_scan = None
         try:
-            frame = self.camera_frame('fixed')
+            camera = frame.get('camera', 'fixed')
             crucible_result = self.locate_text(
-                detection['prompt'], 'rs', 'fixed',
+                detection['prompt'], 'rs', camera,
                 detection['box_threshold'], detection['text_threshold'],
                 frame=frame, include_model_depth=False, return_masks=True)
             cup_result = self.locate_text(
-                detection['fallback_prompt'], 'rs', 'fixed',
+                detection['fallback_prompt'], 'rs', camera,
                 detection['fallback_box_threshold'],
                 detection['fallback_text_threshold'],
                 frame=frame, include_model_depth=False, return_masks=True)
@@ -1096,15 +1131,421 @@ class Console(Node):
             raise
         except (TypeError, ValueError, KeyError) as exc:
             raise Unavailable(f'坩埚识别失败：{exc}') from exc
-        with self.lock:
-            self.crucible_scan = (time.monotonic(), result)
         count = len(result.get('targets', []))
-        self.add_log(f'坩埚识别完成，发现 {count} 个候选目标')
+        self.add_log(f'{frame.get("camera", "fixed")} 相机坩埚识别完成，发现 {count} 个候选目标')
         return {
             **result,
             'target': 'crucible',
             'message': f'已识别 {count} 个坩埚候选，请按序号选择目标',
         }
+
+    def scan_crucibles(self):
+        status = self.status()
+        if status['task_active'] or status['pickplace_active']:
+            raise Unavailable('当前有抓取任务正在执行，不能识别坩埚')
+        if not status['camera']:
+            raise Unavailable('固定相机没有新鲜 RGB-D 画面')
+        with self.lock:
+            self.crucible_scan = None
+            self.crucible_localization = {
+                'mode': self.crucible_vision_mode,
+                'state': 'coarse',
+                'objects': [],
+                'error': None,
+            }
+        result = self._detect_crucibles_in_frame(self.camera_frame('fixed'))
+        with self.lock:
+            self.crucible_scan = (time.monotonic(), result)
+            self.crucible_localization = {
+                'mode': self.crucible_vision_mode,
+                'state': 'coarse', 'objects': [], 'error': None,
+                'fixed_frame': result['id'],
+            }
+        return result
+
+    def _observation_scene(self, detections, target_number):
+        sizes = self.crucible_config['sizes']
+        geometries = []
+        for item in detections:
+            geometry = item['geometry']
+            size = sizes[geometry['size']]
+            height = max(float(size['height_m']),
+                         float(geometry['measured_height_m']))
+            radius = max(float(size['diameter_m']) * 0.5,
+                         float(geometry['radius_m']))
+            center = [float(geometry['xyz'][0]), float(geometry['xyz'][1]),
+                      float(geometry['table_z']) + height * 0.5]
+            geometries.append((item['number'], center, radius, height))
+
+        table_z = float(np.median([
+            item['geometry']['table_z'] for item in detections]))
+        table = CollisionObject()
+        table.header.frame_id = BASE_FRAME
+        table.id = 'work_table_top'
+        table.operation = CollisionObject.ADD
+        table_shape = SolidPrimitive(type=SolidPrimitive.BOX, dimensions=[1.5, 1.0, 0.06])
+        table_pose = PoseStamped().pose
+        table_pose.position.z = table_z - 0.03
+        table_pose.orientation.w = 1.0
+        table.primitives = [table_shape]
+        table.primitive_poses = [table_pose]
+
+        world_objects = [table]
+        obstacle_index = 0
+        for number, center, radius, height in geometries:
+            collision = CollisionObject()
+            collision.header.frame_id = BASE_FRAME
+            if number == target_number:
+                collision.id = 'selected_crucible'
+            else:
+                collision.id = f'crucible_obstacle_{obstacle_index}'
+                obstacle_index += 1
+            collision.operation = CollisionObject.ADD
+            cylinder = SolidPrimitive(
+                type=SolidPrimitive.CYLINDER, dimensions=[height, radius])
+            pose = PoseStamped().pose
+            pose.position.x, pose.position.y, pose.position.z = center
+            pose.orientation.w = 1.0
+            collision.primitives = [cylinder]
+            collision.primitive_poses = [pose]
+            world_objects.append(collision)
+
+        attached = AttachedCollisionObject()
+        attached.link_name = self.moveit_config.get('attachment_link', 'fr3_link8')
+        configured_touch_links = self.moveit_config.get('touch_links', attached.link_name)
+        attached.touch_links = ([link.strip() for link in configured_touch_links.split(',')
+                                 if link.strip()] if isinstance(configured_touch_links, str)
+                                else list(configured_touch_links))
+        proxy = CollisionObject()
+        proxy.header.frame_id = attached.link_name
+        proxy.id = 'crucible_gripper_proxy'
+        proxy.operation = CollisionObject.ADD
+        tcp = self.tcp_config
+        tcp_q = np.asarray(tcp['quaternion_xyzw'], dtype=float)
+        tcp_t = np.asarray(tcp['translation_m'], dtype=float)
+        rotation = rotation_matrix(tcp_q)
+        open_width = float(self.gripper_config['maximum_width'])
+        for box in self.crucible_config['grasp']['gripper_collision_boxes_tcp']:
+            shape = SolidPrimitive(type=SolidPrimitive.BOX,
+                                   dimensions=list(map(float, box['size_m'])))
+            pose = PoseStamped().pose
+            local_center = np.asarray(box['center_m'], dtype=float).copy()
+            if abs(local_center[1]) > 1e-9:
+                local_center[1] = math.copysign(
+                    open_width * 0.5 + float(box['size_m'][1]) * 0.5,
+                    local_center[1])
+            center = tcp_t + rotation @ local_center
+            pose.position.x, pose.position.y, pose.position.z = center.tolist()
+            pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w = (
+                tcp_q.tolist())
+            proxy.primitives.append(shape)
+            proxy.primitive_poses.append(pose)
+        attached.object = proxy
+
+        query = GetPlanningScene.Request()
+        query.components.components = (
+            PlanningSceneComponents.WORLD_OBJECT_NAMES |
+            PlanningSceneComponents.ROBOT_STATE_ATTACHED_OBJECTS)
+        scene = self.wait(self.get_planning_scene.call_async(query), 4).scene
+        request = ApplyPlanningScene.Request()
+        request.scene.is_diff = True
+        request.scene.robot_state.is_diff = True
+        desired_world = {item.id for item in world_objects}
+        for item in scene.world.collision_objects:
+            if (item.id in {'work_table_top', 'selected_crucible',
+                            'crucible_gripper_proxy'} or
+                    item.id.startswith('crucible_obstacle_')) and item.id not in desired_world:
+                removed = CollisionObject()
+                removed.id = item.id
+                removed.operation = CollisionObject.REMOVE
+                request.scene.world.collision_objects.append(removed)
+        request.scene.world.collision_objects.extend(world_objects)
+        for item in scene.robot_state.attached_collision_objects:
+            if item.object.id in {'selected_crucible', 'crucible_gripper_proxy'}:
+                removed = AttachedCollisionObject()
+                removed.link_name = item.link_name
+                removed.object.id = item.object.id
+                removed.object.operation = CollisionObject.REMOVE
+                request.scene.robot_state.attached_collision_objects.append(removed)
+        request.scene.robot_state.attached_collision_objects.append(attached)
+        response = self.wait(self.apply_planning_scene.call_async(request), 4)
+        if not response.success:
+            raise Unavailable('MoveIt未能建立腕部观察位姿的坩埚碰撞场景')
+        return geometries, table_z
+
+    def _clear_observation_scene(self):
+        if not (self.apply_planning_scene.service_is_ready() and
+                self.get_planning_scene.service_is_ready()):
+            raise Unavailable('无法确认腕部观察碰撞场景已清理')
+        query = GetPlanningScene.Request()
+        query.components.components = (
+            PlanningSceneComponents.WORLD_OBJECT_NAMES |
+            PlanningSceneComponents.ROBOT_STATE_ATTACHED_OBJECTS)
+        scene = self.wait(self.get_planning_scene.call_async(query), 4).scene
+        temporary_ids = {'work_table_top', 'selected_crucible'}
+        request = ApplyPlanningScene.Request()
+        request.scene.is_diff = True
+        request.scene.robot_state.is_diff = True
+        for item in scene.world.collision_objects:
+            if item.id in temporary_ids or item.id.startswith('crucible_obstacle_'):
+                removed = CollisionObject()
+                removed.id = item.id
+                removed.operation = CollisionObject.REMOVE
+                request.scene.world.collision_objects.append(removed)
+        for item in scene.robot_state.attached_collision_objects:
+            if item.object.id == 'crucible_gripper_proxy':
+                removed = AttachedCollisionObject()
+                removed.link_name = item.link_name
+                removed.object.id = item.object.id
+                removed.object.operation = CollisionObject.REMOVE
+                request.scene.robot_state.attached_collision_objects.append(removed)
+        if request.scene.world.collision_objects or request.scene.robot_state.attached_collision_objects:
+            response = self.wait(self.apply_planning_scene.call_async(request), 4)
+            if not response.success:
+                raise Unavailable('MoveIt未能清理腕部观察阶段的临时碰撞场景')
+
+        verification = self.wait(self.get_planning_scene.call_async(query), 4).scene
+        remaining_world = [
+            item.id for item in verification.world.collision_objects
+            if item.id in temporary_ids or item.id.startswith('crucible_obstacle_')]
+        remaining_attached = [
+            item.object.id for item in verification.robot_state.attached_collision_objects
+            if item.object.id == 'crucible_gripper_proxy']
+        if remaining_world or remaining_attached:
+            raise Unavailable('腕部观察阶段的临时碰撞物仍残留在MoveIt场景中')
+
+    def _execute_observation_trajectory(self, trajectory):
+        with self.lock:
+            if self.emergency_stop_latched:
+                raise Unavailable('腕部观察移动前检测到软件急停锁定')
+        goal = FollowJointTrajectory.Goal()
+        goal.trajectory = trajectory
+        handle = self.wait(self.arm.send_goal_async(goal), 5)
+        if not handle.accepted:
+            raise Unavailable('机械臂控制器拒绝腕部观察位姿轨迹')
+        with self.lock:
+            self.active_arm_goal = handle
+        duration = trajectory.points[-1].time_from_start
+        timeout = max(15.0, duration.sec + duration.nanosec * 1e-9 + 10.0)
+        try:
+            result = self.wait(handle.get_result_async(), timeout)
+        finally:
+            with self.lock:
+                self.active_arm_goal = None
+        with self.lock:
+            if self.emergency_stop_latched:
+                raise Unavailable('腕部观察移动期间触发软件急停')
+        if (result.status != GoalStatus.STATUS_SUCCEEDED or
+                result.result.error_code != FollowJointTrajectory.Result.SUCCESSFUL):
+            raise Unavailable('机械臂未能到达腕部观察位姿')
+
+    def _move_to_crucible_observation(self, target_geometry, detections, target_number):
+        if self.wrist_handeye is None:
+            raise Unavailable('腕部相机手眼标定文件不可用')
+        if (self.wrist_handeye.shape != (4, 4) or
+                not np.isfinite(self.wrist_handeye).all() or
+                not np.allclose(self.wrist_handeye[3], [0.0, 0.0, 0.0, 1.0], atol=1e-6) or
+                not np.allclose(self.wrist_handeye[:3, :3].T @
+                                self.wrist_handeye[:3, :3], np.eye(3), atol=1e-4) or
+                np.linalg.det(self.wrist_handeye[:3, :3]) < 0.999):
+            raise Unavailable('腕部相机手眼矩阵格式或旋转正交性无效')
+        if not (self.wrist_frames and self.apply_planning_scene.service_is_ready() and
+                self.get_planning_scene.service_is_ready() and
+                self.planner.service_is_ready() and self.arm.server_is_ready()):
+            raise Unavailable('腕部RGB-D、MoveIt场景或机械臂接口未就绪')
+        geometries, table_z = self._observation_scene(
+            detections, int(target_number))
+        status = self.status()
+        if not status['arm']:
+            raise Unavailable('腕部观察位姿规划需要新鲜的关节状态')
+        joints = status['joints']
+        start_state = RobotState(is_diff=True)
+        start_state.joint_state.name = list(ARM_JOINTS)
+        start_state.joint_state.position = [float(joints[name]) for name in ARM_JOINTS]
+
+        tcp_q = np.asarray([1.0, 0.0, 0.0, 0.0])
+        calibrated_tcp_q = np.asarray(self.tcp_config['quaternion_xyzw'], dtype=float)
+        tcp_inverse = calibrated_tcp_q.copy()
+        tcp_inverse[:3] *= -1
+        flange_q = np.asarray(self.quaternion_product(
+            tcp_q.tolist(), tcp_inverse.tolist()), dtype=float)
+        flange_q /= np.linalg.norm(flange_q)
+        clearance = float(self.crucible_config['grasp']['wrist_observation_clearance_m'])
+        if not math.isfinite(clearance) or not 0.15 <= clearance <= 0.50:
+            raise Unavailable('腕部观察安全高度配置必须在150–500 mm之间')
+        highest = max(center[2] + height * 0.5
+                      for _, center, _, height in geometries)
+        observation_xyz = [float(target_geometry['xyz'][0]),
+                           float(target_geometry['xyz'][1]),
+                           max(highest, table_z) + clearance]
+        trajectory, _, _ = self.plan_pickplace_target(
+            np.asarray(observation_xyz) * 1000.0, flange_q, start_state, 0.10)
+        latest = self.status()['joints']
+        if any(abs(float(latest.get(name, math.nan)) - float(joints[name])) > 0.03
+               for name in ARM_JOINTS):
+            raise Unavailable('腕部观察位姿规划期间机械臂状态变化，请停稳后重试')
+        self.add_log('双相机定位：MoveIt已检查桌面、目标坩埚、邻锅及夹爪代理，开始移动到安全观察位姿')
+        self._execute_observation_trajectory(trajectory)
+        settled_after = time.monotonic()
+        deadline = settled_after + 4.0
+        frame = None
+        while time.monotonic() < deadline:
+            time.sleep(0.35)
+            with self.lock:
+                candidates = [item for item in self.wrist_frames
+                              if item['received'] > settled_after]
+            if candidates:
+                frame = candidates[-1]
+                break
+        if frame is None:
+            raise Unavailable('机械臂到位后没有收到新的腕部RGB-D帧')
+        if self.camera_to_base('wrist', frame) is None:
+            raise Unavailable('腕部RGB-D帧没有匹配的手眼变换和末端位姿')
+        return frame
+
+    def _refine_crucible_scan(self, scan_result, target_number):
+        scan_result = copy.deepcopy(scan_result)
+        coarse = scan_result.get('targets', [])
+        selected = next((item for item in coarse if item.get('number') == target_number), None)
+        if selected is None:
+            raise Unavailable('固定相机全局结果中找不到所选坩埚')
+        try:
+            frame = self._move_to_crucible_observation(
+                selected['geometry'], coarse, target_number)
+            refined_result = self._detect_crucibles_in_frame(frame)
+        finally:
+            self._clear_observation_scene()
+        local = refined_result.get('targets', [])
+        if refined_result.get('unresolved'):
+            raise Unavailable(
+                '腕部相机附近存在定位不可靠的坩埚候选，停止下降：' +
+                ', '.join(map(str, refined_result['unresolved'])))
+        if not local:
+            raise Unavailable('腕部相机没有可靠识别到目标坩埚')
+
+        def distances_to(geometry):
+            point = np.asarray(geometry['xyz'][:2], dtype=float)
+            return sorted(
+                ((float(np.linalg.norm(
+                    np.asarray(item['geometry']['xyz'][:2], dtype=float) - point)), item)
+                 for item in local), key=lambda entry: entry[0])
+
+        nearest = distances_to(selected['geometry'])
+        max_match = float(self.crucible_config['grasp']['wrist_match_max_distance_m'])
+        ambiguity = float(
+            self.crucible_config['grasp']['wrist_match_ambiguity_margin_m'])
+        if (not math.isfinite(max_match) or max_match <= 0.0 or
+                not math.isfinite(ambiguity) or ambiguity < 0.0):
+            raise Unavailable('腕部相机目标关联距离配置无效')
+        if nearest[0][0] > max_match:
+            raise Unavailable(
+                f'腕部相机目标匹配偏差过大：{nearest[0][0] * 1000:.1f} mm')
+        if len(nearest) > 1 and nearest[1][0] - nearest[0][0] < ambiguity:
+            raise Unavailable('腕部相机无法唯一匹配固定相机选中的坩埚')
+        refined_target = nearest[0][1]
+        coarse_target_distances = sorted(
+            [(float(np.linalg.norm(
+                np.asarray(item['geometry']['xyz'][:2], dtype=float) -
+                np.asarray(refined_target['geometry']['xyz'][:2], dtype=float))), item)
+             for item in coarse], key=lambda entry: entry[0])
+        if (len(coarse_target_distances) > 1 and
+                coarse_target_distances[1][0] - coarse_target_distances[0][0] < ambiguity):
+            raise Unavailable('腕部目标对应多个固定相机候选，无法安全确认目标身份')
+        if refined_target['geometry']['size'] != selected['geometry']['size']:
+            raise Unavailable(
+                '固定相机与腕部相机判断的坩埚型号不一致，停止抓取以避免使用错误尺寸')
+
+        used_local = {id(refined_target)}
+        updated = []
+        localization = []
+        for item in coarse:
+            match_list = distances_to(item['geometry'])
+            match = None
+            if item['number'] == target_number:
+                match = (nearest[0][0], refined_target)
+            elif match_list and match_list[0][0] <= max_match:
+                candidate = match_list[0][1]
+                coarse_distances = sorted(
+                    [(float(np.linalg.norm(
+                        np.asarray(other['geometry']['xyz'][:2], dtype=float) -
+                        np.asarray(candidate['geometry']['xyz'][:2], dtype=float))), other)
+                     for other in coarse], key=lambda entry: entry[0])
+                candidate_is_unique = (
+                    len(match_list) == 1 or
+                    match_list[1][0] - match_list[0][0] >= ambiguity)
+                coarse_is_unique = (
+                    len(coarse_distances) == 1 or
+                    coarse_distances[1][0] - coarse_distances[0][0] >= ambiguity)
+                if (candidate_is_unique and coarse_is_unique and
+                        coarse_distances[0][1]['number'] == item['number'] and
+                        id(candidate) not in used_local):
+                    match = match_list[0]
+            if match is not None:
+                distance, candidate = match
+                used_local.add(id(candidate))
+                old_xyz = np.asarray(item['geometry']['xyz'], dtype=float)
+                new_xyz = np.asarray(candidate['geometry']['xyz'], dtype=float)
+                item['geometry'] = candidate['geometry']
+                corrected_point = {
+                    'u': item['u'], 'v': item['v'], 'xyz': new_xyz.tolist(),
+                    'frame': BASE_FRAME, 'image_frame': scan_result['id'],
+                }
+                item['point'] = corrected_point
+                item['coordinates'] = {'rs': corrected_point}
+                item['label'] = candidate['label']
+                localization.append({
+                    'number': item['number'],
+                    'coarse_xyz': old_xyz.tolist(),
+                    'refined_xyz': new_xyz.tolist(),
+                    'delta_xyz_mm': ((new_xyz - old_xyz) * 1000.0).tolist(),
+                    'distance_mm': distance * 1000.0,
+                    'camera': 'wrist',
+                })
+            updated.append(item)
+
+        extra_obstacles = []
+        for candidate in local:
+            if id(candidate) in used_local:
+                continue
+            extra_obstacles.append(candidate['geometry'])
+            localization.append({
+                'number': None, 'coarse_xyz': None,
+                'refined_xyz': candidate['geometry']['xyz'],
+                'delta_xyz_mm': None, 'distance_mm': None, 'camera': 'wrist',
+                'status': '腕部相机新增邻锅',
+            })
+
+        scan_result['targets'] = updated
+        scan_result['refined_obstacles'] = extra_obstacles
+        scan_result['unresolved'] = []
+        scan_result['localization'] = localization
+        scan_result['refined_frame'] = frame['id']
+        with self.lock:
+            self.crucible_scan = (time.monotonic(), scan_result)
+            self.crucible_localization = {
+                'mode': 'dual', 'state': 'refined', 'objects': localization,
+                'error': None, 'fixed_frame': scan_result['id'],
+                'wrist_frame': frame['id'],
+            }
+        self.add_log(
+            f'双相机定位完成：腕部相机修正目标坩埚位置，关联并更新邻锅场景 '
+            f'({len(updated)} 个障碍/目标)')
+        return updated
+
+    def _run_dual_crucible_localization(self, scan_result, target_number):
+        with self.lock:
+            self.crucible_localization = {
+                'mode': 'dual', 'state': 'observing', 'objects': [], 'error': None,
+            }
+        try:
+            return self._refine_crucible_scan(scan_result, target_number)
+        except Exception as exc:
+            with self.lock:
+                self.crucible_localization = {
+                    'mode': 'dual', 'state': 'failed', 'objects': [], 'error': str(exc),
+                }
+            self.add_log(f'腕部局部精定位失败，阻止坩埚下降：{exc}', 'ERROR')
+            raise
 
     def start_crucible_task(self, body):
         if body.get('target') != 'crucible':
@@ -1125,7 +1566,8 @@ class Console(Node):
             raise ValueError('请从本次识别结果中选择一个坩埚序号')
         with self.lock:
             scan = self.crucible_scan
-        if not scan or time.monotonic() - scan[0] > 600:
+        maximum_scan_age = 60.0 if self.crucible_vision_mode == 'dual' else 600.0
+        if not scan or time.monotonic() - scan[0] > maximum_scan_age:
             raise Unavailable('坩埚识别结果已过期，请重新识别')
         if body.get('image_frame') != scan[1]['id']:
             raise Unavailable('坩埚选择与当前识别帧不一致，请重新选择')
@@ -1159,6 +1601,20 @@ class Console(Node):
                     raise Unavailable('MoveIt 或夹爪动作接口尚未就绪')
                 if not status['crucible_executor_ready']:
                     raise Unavailable('坩埚抓取执行器尚未就绪')
+                initial_pose, _ = self.current_flange_pose()
+                if self.crucible_vision_mode == 'dual':
+                    with self.lock:
+                        self.crucible_localization = {
+                            'mode': 'dual', 'state': 'starting', 'objects': [], 'error': None,
+                        }
+                    self._run_dual_crucible_localization(scan[1], target_number)
+                    with self.lock:
+                        scan = self.crucible_scan
+                    detections = scan[1].get('targets', [])
+                    selected = next((item for item in detections
+                                     if item.get('number') == target_number), None)
+                    if selected is None:
+                        raise Unavailable('腕部精定位后未能保留所选目标')
                 geometry = selected['geometry']
                 size_name = geometry['size']
                 if body.get('crucible_size') != size_name:
@@ -1195,6 +1651,18 @@ class Console(Node):
                         'number': item['number'],
                         'collision_id': f'crucible_obstacle_{len(obstacles)}',
                     })
+                for neighbor in scan[1].get('refined_obstacles', []):
+                    nominal_radius = float(sizes[neighbor['size']]['diameter_m']) * 0.5
+                    nominal_height = float(neighbor['height_m'])
+                    top = max(nominal_height, float(neighbor['measured_height_m']))
+                    center = [*neighbor['xyz'][:2], neighbor['table_z'] + top * 0.5]
+                    obstacles.append({
+                        'xyz': center,
+                        'height_m': top,
+                        'radius_m': max(nominal_radius, neighbor['radius_m']),
+                        'number': None,
+                        'collision_id': f'crucible_obstacle_{len(obstacles)}',
+                    })
 
                 parameters = {
                     'cup_height': height,
@@ -1225,6 +1693,11 @@ class Console(Node):
                     'manual_pregrasp_height': float(grasp['pregrasp_distance_m']),
                     'manual_lift_height': float(grasp['lift_height_m']),
                     'return_to_start': task_mode in ('return', 'place'),
+                    'return_joint_positions_json': (
+                        json.dumps({name: float(status['joints'][name])
+                                    for name in ARM_JOINTS})
+                        if self.crucible_vision_mode == 'dual' and
+                        task_mode in ('return', 'place') else ''),
                     'manual_place_enabled': task_mode == 'place',
                     'manual_place_x': float(placement[0]) if placement is not None else 0.0,
                     'manual_place_y': float(placement[1]) if placement is not None else 0.0,
@@ -1284,7 +1757,6 @@ class Console(Node):
                 else:
                     raise Unavailable('坩埚抓取位姿未能送达执行器，请查看节点状态')
 
-                initial_pose, _ = self.current_flange_pose()
                 with self.lock:
                     self.recovery_joint_positions = {
                         name: float(status['joints'][name]) for name in ARM_JOINTS}
@@ -1301,11 +1773,21 @@ class Console(Node):
                         self.crucible_start_requested = False
                         self.crucible_run = None
                     raise Unavailable(response.message)
+                with self.lock:
+                    if self.crucible_vision_mode == 'dual':
+                        self.crucible_localization['state'] = 'grasping'
                 self.add_log(
                     f'坩埚 #{target_number} {"小" if size_name == "small" else "大"}型号任务已启动 · '
                     f'候选方向 {len(grasp["yaw_angles_deg"])} 个 · '
                     f'密集场景障碍物 {len(obstacles)} 个')
                 return {'message': response.message}
+            except Exception as exc:
+                with self.lock:
+                    if self.crucible_localization.get('state') in (
+                            'observing', 'starting', 'refined', 'grasping'):
+                        self.crucible_localization.update({
+                            'state': 'failed', 'error': str(exc)})
+                raise
             finally:
                 self.gripper_lock.release()
         finally:
@@ -1321,6 +1803,10 @@ class Console(Node):
             self.crucible_run = None
             self.crucible_start_requested = False
             self.crucible_scan = None
+            self.crucible_localization = {
+                'mode': self.crucible_vision_mode,
+                'state': 'idle', 'objects': [], 'error': None,
+            }
         self.add_log(f'坩埚抓取任务已复位：{response.message}')
         return {'message': response.message}
 
@@ -2946,10 +3432,11 @@ def main():
     parser.add_argument('--open-browser', choices=('true', 'false'), default='false')
     parser.add_argument('--profile', type=Path,
                         default=PACKAGE_DIR / 'config' / 'real_robot.yaml')
+    parser.add_argument('--crucible-vision-mode', choices=('single', 'dual'), default='dual')
     args = parser.parse_args()
     config = yaml.safe_load(args.profile.read_text())
     rclpy.init()
-    node = Console(config)
+    node = Console(config, args.crucible_vision_mode)
 
     def spin():
         try:

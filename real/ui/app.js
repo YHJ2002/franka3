@@ -990,6 +990,7 @@ function mount() {
           <h2 id="crucible-detection-title">坩埚检测</h2>
           <button type="button" id="crucible-scan" class="primary wide">点击识别坩埚</button>
           <p class="metadata" id="crucible-scan-state" aria-live="polite"></p>
+          <p class="metadata" id="crucible-localization-state" aria-live="polite"></p>
           <p class="metadata text-hint">检测结果按画面从左到右编号。请选择要抓取的坩埚序号。</p>
         </section>
         <label class="field">坩埚型号<select id="crucible-size">
@@ -1502,9 +1503,34 @@ function renderCruciblePage() {
     '尚未选择坩埚';
   const scanMatches = Boolean(status.crucible_scan && result &&
     status.crucible_scan.id === result.id);
+  const dualMode = status.crucible_vision_mode === 'dual';
   const unresolved = result && result.unresolved && result.unresolved.length;
   $('crucible-scan-state').textContent = result && scanMatches ?
     `已识别 ${count} 个候选 · ${selected}${unresolved ? ' · 有候选定位不可靠，请重新识别' : ''}` : '等待识别';
+  const localizationState = $('crucible-localization-state');
+  const localization = status.crucible_localization;
+  if (localizationState) {
+    if (!dualMode) {
+      localizationState.textContent = '当前模式：固定相机全局定位';
+    } else if (localization && localization.state === 'observing') {
+      localizationState.textContent = '双相机定位：正在移动到安全观察位姿';
+    } else if (localization && localization.state === 'refined') {
+      const target = localization.objects.find(item => item.number === task.a?.targetNumber);
+      localizationState.textContent = target ?
+        `双相机定位完成 · 固定相机 ${target.coarse_xyz.map(value => (value * 1000).toFixed(1)).join(' / ')} mm · ` +
+          `腕部相机 ${target.refined_xyz.map(value => (value * 1000).toFixed(1)).join(' / ')} mm · ` +
+          `差值 ${target.delta_xyz_mm.map(value => value.toFixed(1)).join(' / ')} mm · ` +
+          `距离 ${target.distance_mm.toFixed(1)} mm` :
+        '双相机定位完成，邻锅碰撞场景已更新';
+    } else if (localization && localization.state === 'failed') {
+      localizationState.textContent = `腕部精定位失败 · ${localization.error}`;
+    } else if (localization && localization.state === 'completed') {
+      localizationState.textContent = localization.objects?.length ?
+        '双相机定位完成，抓取任务已结束' : '固定相机抓取任务已结束';
+    } else {
+      localizationState.textContent = '当前模式：固定相机粗定位 + 腕部相机精定位';
+    }
+  }
   const poseState = $('crucible-pose-state');
   if (poseState) poseState.textContent = task.a && task.a.xyz ?
     `检测位置 A · ${task.a.xyz.map(value => (value * 1000).toFixed(1)).join(' / ')} mm · ${selected}` :
@@ -1515,6 +1541,7 @@ function renderCruciblePage() {
     const phase = status.crucible_task && status.crucible_task.phase;
     const notReady = !status.arm || !status.moveit || !status.gripper ||
       !status.crucible_executor_ready || status.task_active ||
+      status.target_motion_active || status.pickplace_active ||
       emergencyStopBlocksMotion() ||
       (phase && !['WAIT_POSES', 'DONE', 'FAILED'].includes(phase));
     start.disabled = missing || unresolved || !scanMatches ||

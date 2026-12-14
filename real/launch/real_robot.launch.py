@@ -54,6 +54,7 @@ def generate_launch_description():
     workbench = ExecuteProcess(
         cmd=['/usr/bin/python3', '-B', os.path.join(package_share, 'ui', 'server.py'),
              '--profile', profile_path, '--port', LaunchConfiguration('ui_port'),
+             '--crucible-vision-mode', LaunchConfiguration('crucible_vision_mode'),
              '--open-browser', LaunchConfiguration('open_browser')],
         name='franka_workbench',
         output='screen',
@@ -433,6 +434,8 @@ def generate_launch_description():
         DeclareLaunchArgument('start_grasp_executor', default_value='false'),
         DeclareLaunchArgument('grasp_planner', default_value='grasps_rrtstar',
                               choices=['grasps_rrtstar', 'rrtconnect']),
+        DeclareLaunchArgument('crucible_vision_mode', default_value='dual',
+                              choices=['single', 'dual']),
         DeclareLaunchArgument('cup_pose_timeout_seconds', default_value='300.0'),
         DeclareLaunchArgument('enable_motion', default_value='false'),
         DeclareLaunchArgument('enable_gripper', default_value='false'),

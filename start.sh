@@ -5,11 +5,24 @@ project_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 driver_setup="${FRANKA3_DRIVER_SETUP:-/home/fudan/Workspace/gjzhong/franka_ros2_ws/install/setup.bash}"
 # Set to "rrtconnect" to use the legacy fixed-pose planner.
 grasp_planner="${FRANKA3_GRASP_PLANNER:-grasps_rrtstar}"
+crucible_vision_mode="${FRANKA3_CRUCIBLE_VISION_MODE:-dual}"
+wrist_camera_enabled=false
+if [[ "$crucible_vision_mode" == dual ]]; then
+  wrist_camera_enabled=true
+fi
 
 case "$grasp_planner" in
   grasps_rrtstar|rrtconnect) ;;
   *)
     printf '无效的抓取规划模式：%s（可选 grasps_rrtstar 或 rrtconnect）\n' "$grasp_planner" >&2
+    exit 2
+    ;;
+esac
+
+case "$crucible_vision_mode" in
+  single|dual) ;;
+  *)
+    printf '无效的坩埚视觉模式：%s（可选 single 或 dual）\n' "$crucible_vision_mode" >&2
     exit 2
     ;;
 esac
@@ -71,9 +84,11 @@ fi
 set -m
 ros2 launch grasp_simulation real_robot.launch.py \
   connect_robot:=true start_motion_controller:=true start_moveit:=true \
-  enable_motion:=true enable_gripper:=true start_camera:=true start_wrist_camera:=true \
+  enable_motion:=true enable_gripper:=true start_camera:=true \
+  start_wrist_camera:="$wrist_camera_enabled" \
   depth_source:=realsense start_vggt:=true start_grasp_executor:=true auto_start:=false \
   grasp_planner:="$grasp_planner" \
+  crucible_vision_mode:="$crucible_vision_mode" \
   start_ui:=true "$@" &
 launch_pid=$!
 
