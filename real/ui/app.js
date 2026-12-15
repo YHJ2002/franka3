@@ -73,6 +73,7 @@ let targetMotionRevision = 0;
 let targetMotionPending = false;
 let cupGraspPending = false;
 let cupScanPending = false;
+const localizationCapturePending = {fixed: false, wrist: false};
 let restorePosePending = false;
 let crucibleScanPending = false;
 const cupPhases = {
@@ -460,9 +461,56 @@ function renderStatus() {
   updatePickPlaceActions();
   renderPickPlaceProgress(status.pickplace);
   updateTargetMotionActions();
+  updateLocalizationCaptureActions();
   renderTargetMotionProgress(status.target_motion);
   updatePointActions();
   renderCupGrasp();
+}
+
+function updateLocalizationCaptureActions() {
+  const fixedButton = $('fixed-localization-capture');
+  const wristButton = $('wrist-localization-capture');
+  if (!fixedButton || !wristButton) return;
+  const activePhase = task => task && task.phase &&
+    !['WAIT_POSES', 'DONE', 'FAILED'].includes(task.phase);
+  const busy = Boolean(status.pickplace_active || status.target_motion_active ||
+    activePhase(status.cup_task) || activePhase(status.chips_task) ||
+    activePhase(status.crucible_task));
+  const capturing = localizationCapturePending.fixed || localizationCapturePending.wrist;
+  fixedButton.disabled = busy || capturing ||
+    !(status.cameras && status.cameras.fixed);
+  wristButton.disabled = busy || capturing || !status.arm ||
+    !(status.cameras && status.cameras.wrist);
+  fixedButton.textContent = localizationCapturePending.fixed ?
+    '固定相机采集中…' : '固定相机识别 5 帧';
+  wristButton.textContent = localizationCapturePending.wrist ?
+    '腕部相机采集中…' : '腕部相机识别 5 帧';
+}
+
+async function captureLocalizationValidation(camera) {
+  if (localizationCapturePending[camera]) return;
+  localizationCapturePending[camera] = true;
+  const output = $('localization-capture-status');
+  updateLocalizationCaptureActions();
+  output.textContent = `${cameraLabels[camera]}正在采集5帧并逐帧识别…`;
+  output.classList.remove('error');
+  try {
+    const result = await request('/api/localization-validation/capture', {camera});
+    const frameLines = result.frames.map((frame, index) => {
+      const detections = frame.targets.map(target =>
+        `#${target.number} ${target.xyz.map(value => (value * 1000).toFixed(1)).join(' / ')} mm`);
+      return `第${index + 1}帧 ${frame.error ||
+        (detections.length ? detections.join('；') : '未检出可靠坩埚')}`;
+    });
+    output.textContent = `${cameraLabels[camera]}完成 ${result.valid_frame_count}/5 帧 · ` +
+      `${result.report_path}\n${frameLines.join('\n')}`;
+  } catch (error) {
+    output.textContent = error.message;
+    output.classList.add('error');
+  } finally {
+    localizationCapturePending[camera] = false;
+    updateLocalizationCaptureActions();
+  }
 }
 
 function renderCupGrasp() {
@@ -1050,9 +1098,15 @@ function mount() {
     };
     $('crucible-size').value = tasks.crucible.size;
     $('crucible-size').onchange = event => {
-      tasks.crucible.size = event.target.value;
+      const task = tasks.crucible;
+      task.size = event.target.value;
+      task.pickSequence++;
+      task.frame = null;
+      task.textResult = null;
+      task.a = null;
       renderCruciblePage();
       overlay();
+      message('坩埚型号已更改，请按新型号重新识别');
     };
     bindPointFields('a');
     $('point-a').querySelectorAll('input').forEach(input => { input.readOnly = true; });
@@ -1110,6 +1164,15 @@ function mount() {
       ${coordinateFields('a', pointLabels.a, false)}${coordinateFields('b', pointLabels.b, false)}` :
       placement ? coordinateFields('a', titleForA, true) :
       `<div class="side-section"><h2>${titleForA}</h2><div id="point-a"></div>${page === 'live' ? '<div id="dual-point-a"></div>' : ''}</div>`}
+    ${motion ? `<section class="side-section" id="localization-validation">
+      <h2>定位重复性采集</h2>
+      <p class="metadata">每次采集所选相机的5帧 RGB-D，独立识别并保存坐标和拟合质量。此操作不会移动机械臂。</p>
+      <div class="button-row">
+        <button type="button" id="fixed-localization-capture">固定相机识别 5 帧</button>
+        <button type="button" id="wrist-localization-capture">腕部相机识别 5 帧</button>
+      </div>
+      <p class="metadata" id="localization-capture-status" aria-live="polite"></p>
+    </section>` : ''}
     ${placement ? `${coordinateFields('b', pointLabels.b, true)}
       <section class="side-section" aria-labelledby="task-preview-title">
         <h2 id="task-preview-title">任务点位预览</h2>
@@ -1274,6 +1337,9 @@ function mount() {
       tasks.motion.mode = event.target.value;
       message(event.target.value === 'b' ? '点击画面设置放置点 B' : '点击画面设置抓取点 A');
     };
+    $('fixed-localization-capture').onclick = () => captureLocalizationValidation('fixed');
+    $('wrist-localization-capture').onclick = () => captureLocalizationValidation('wrist');
+    updateLocalizationCaptureActions();
   }
   if (placement) {
     for (const button of $('task-modes').querySelectorAll('button')) {
@@ -1399,7 +1465,6 @@ function selectTarget(mode) {
   task[mode] = {...point, camera: task.camera, targetNumber: number,
     source, coordinates: item.coordinates};
   if (page === 'crucible' && mode === 'a') {
-    task.size = item.geometry.size;
     $('crucible-size').value = task.size;
   }
   delete task.drafts[mode];
@@ -1498,29 +1563,65 @@ function renderCruciblePage() {
   const task = tasks.crucible;
   const taskMode = crucibleOperations[task.operation];
   const result = task.textResult;
-  const count = result && result.targets ? result.targets.length : 0;
+  const count = result ? (result.candidate_count ?? (result.targets || []).length) : 0;
   const selected = task.a && task.a.targetNumber ? `已选择坩埚 #${task.a.targetNumber}` :
     '尚未选择坩埚';
   const scanMatches = Boolean(status.crucible_scan && result &&
     status.crucible_scan.id === result.id);
   const dualMode = status.crucible_vision_mode === 'dual';
   const unresolved = result && result.unresolved && result.unresolved.length;
+  const unresolvedWithoutPosition = result && result.unresolved_candidates &&
+    result.unresolved_candidates.some(candidate => !candidate.coarse);
   $('crucible-scan-state').textContent = result && scanMatches ?
-    `已识别 ${count} 个候选 · ${selected}${unresolved ? ' · 有候选定位不可靠，请重新识别' : ''}` : '等待识别';
+    `按${task.size === 'small' ? '小' : '大'}坩埚规格识别 ${count} 个候选 · ${selected}${unresolved ?
+      (dualMode ? ' · 未定位候选将由腕部相机复核' : ' · 有候选定位不可靠，请重新识别') : ''}` : '等待识别';
   const localizationState = $('crucible-localization-state');
   const localization = status.crucible_localization;
   if (localizationState) {
     if (!dualMode) {
       localizationState.textContent = '当前模式：固定相机全局定位';
     } else if (localization && localization.state === 'observing') {
-      localizationState.textContent = '双相机定位：正在移动到安全观察位姿';
+      const fixedXYZ = localization.fixed_xyz_m?.map(value =>
+        (value * 1000).toFixed(1)).join(' / ');
+      const preObservationXYZ = localization.pre_observation_xyz_m?.map(value =>
+        (value * 1000).toFixed(1)).join(' / ');
+      localizationState.textContent = fixedXYZ && preObservationXYZ ?
+        `固定相机粗定位 ID #${localization.fixed_target_id} · ${fixedXYZ} mm · ` +
+          `预观察 TCP XYZ ${preObservationXYZ} mm（Z+150 mm，沿用初始目标姿态）` :
+        '双相机定位：正在移动到预观察位置';
     } else if (localization && localization.state === 'refined') {
       const target = localization.objects.find(item => item.number === task.a?.targetNumber);
+      const circleQuality = target?.multiframe_quality?.circle_quality_by_frame || [];
+      const radialRmse = circleQuality.length ?
+        circleQuality.reduce((sum, quality) => sum + (quality.radial_rmse_m || 0), 0) /
+          circleQuality.length * 1000 : null;
+      const marginText = value => value === null || value === undefined ?
+        '无次近候选' : `${value.toFixed(1)} mm`;
+      const matchInfo = target ?
+        ` · 腕部检测 ID #${target.wrist_id} · 匹配XY ${target.match_distance_mm.toFixed(1)} mm · ` +
+          `唯一余量固定/腕部 ${marginText(target.fixed_uniqueness_margin_mm)}/` +
+          `${marginText(target.wrist_uniqueness_margin_mm)} · 双向唯一通过 · ` +
+          `桌面基准偏差固定/腕部 ${target.fixed_table_reference_delta_mm.toFixed(1)}/` +
+          `${target.wrist_table_reference_delta_mm.toFixed(1)} mm` : '';
+      const tableQuality = localization.table_reference_quality;
+      const neighborRecords = localization.objects.filter(item =>
+        item.number !== null && item.number !== target?.number);
+      const neighborSummary = neighborRecords.length ?
+        ` · 邻锅 ${neighborRecords.map(item => item.refined_xyz ?
+          `固定#${item.fixed_id}↔腕部#${item.wrist_id}` :
+          `固定#${item.fixed_id}保留原障碍`).join('，')}` : '';
+      const wristObstacleCount = localization.objects.filter(item =>
+        item.status === '腕部相机新增邻锅').length;
       localizationState.textContent = target ?
         `双相机定位完成 · 固定相机 ${target.coarse_xyz.map(value => (value * 1000).toFixed(1)).join(' / ')} mm · ` +
           `腕部相机 ${target.refined_xyz.map(value => (value * 1000).toFixed(1)).join(' / ')} mm · ` +
           `差值 ${target.delta_xyz_mm.map(value => value.toFixed(1)).join(' / ')} mm · ` +
-          `距离 ${target.distance_mm.toFixed(1)} mm` :
+          `最终抓取采用腕部中位数 XYZ${matchInfo}` +
+          (tableQuality ? ` · 腕部桌面基准偏差 ${(tableQuality.delta_m * 1000).toFixed(1)} mm` : '') +
+          neighborSummary +
+          (wristObstacleCount ? ` · 新增腕部障碍 ${wristObstacleCount}` : '') +
+          (target.std_xyz_mm ? ` · ${target.frame_count}帧标准差 ${target.std_xyz_mm.map(value => value.toFixed(2)).join(' / ')} mm` : '') +
+          (radialRmse !== null ? ` · 圆拟合平均RMSE ${radialRmse.toFixed(2)} mm` : '') :
         '双相机定位完成，邻锅碰撞场景已更新';
     } else if (localization && localization.state === 'failed') {
       localizationState.textContent = `腕部精定位失败 · ${localization.error}`;
@@ -1544,7 +1645,7 @@ function renderCruciblePage() {
       status.target_motion_active || status.pickplace_active ||
       emergencyStopBlocksMotion() ||
       (phase && !['WAIT_POSES', 'DONE', 'FAILED'].includes(phase));
-    start.disabled = missing || unresolved || !scanMatches ||
+    start.disabled = missing || (unresolved && (!dualMode || unresolvedWithoutPosition)) || !scanMatches ||
       !task.a?.targetNumber || crucibleScanPending || notReady;
     start.textContent = '启动';
   }
@@ -1583,9 +1684,12 @@ async function scanCrucibles() {
   crucibleScanPending = true;
   const button = $('crucible-scan');
   button.disabled = true;
+  $('crucible-size').disabled = true;
   $('crucible-scan-state').textContent = '正在识别坩埚…';
   try {
-    const result = await request('/api/crucible/scan', {});
+    const result = await request('/api/crucible/scan', {
+      crucible_size: tasks.crucible.size,
+    });
     if (version !== viewVersion) return;
     const task = tasks.crucible;
     task.pickSequence++;
@@ -1606,6 +1710,7 @@ async function scanCrucibles() {
     }
   } finally {
     crucibleScanPending = false;
+    $('crucible-size').disabled = false;
     if (version === viewVersion) button.disabled = false;
   }
 }

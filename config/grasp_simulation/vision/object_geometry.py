@@ -7,7 +7,10 @@ import numpy as np
 
 
 class UncertainCrucible(ValueError):
-    pass
+    def __init__(self, message, fits=(), diagnostics=None):
+        super().__init__(message)
+        self.fits = fits
+        self.diagnostics = diagnostics or {}
 
 
 def mask_points(depth, mask, k, distortion, model, rotation, translation, stride=1):
@@ -30,7 +33,14 @@ def mask_points(depth, mask, k, distortion, model, rotation, translation, stride
     return np.column_stack((rays * z[:, None], z)) @ rotation.T + translation
 
 
-def table_plane(depth, foreground, k, distortion, model, rotation, translation, seed_z):
+def table_plane(depth, foreground, k, distortion, model, rotation, translation, seed_z,
+                diagnostics=None):
+    def fail(message, **metrics):
+        if isinstance(diagnostics, dict):
+            diagnostics.update(metrics)
+            diagnostics['error'] = message
+        raise ValueError(message)
+
     # Restrict the fit to the area around the detections and the known table elevation.
     x, y, width, height = cv2.boundingRect(foreground.astype(np.uint8))
     background = np.zeros_like(foreground, dtype=bool)
@@ -41,7 +51,7 @@ def table_plane(depth, foreground, k, distortion, model, rotation, translation, 
                          rotation, translation, stride=4)
     points = points[np.abs(points[:, 2] - seed_z) <= 0.035]
     if len(points) < 60:
-        raise ValueError('桌面附近有效深度点不足')
+        fail('桌面附近有效深度点不足', point_count=int(len(points)))
     rng = np.random.default_rng(0)
     best = np.zeros(len(points), dtype=bool)
     for _ in range(100):
@@ -54,14 +64,40 @@ def table_plane(depth, foreground, k, distortion, model, rotation, translation, 
         if inliers.sum() > best.sum():
             best = inliers
     if best.sum() < max(50, len(points) * 0.35):
-        raise ValueError('无法确认桌面平面')
+        fail('无法确认桌面平面', point_count=int(len(points)),
+             inlier_count=int(best.sum()),
+             inlier_ratio=float(best.sum() / max(len(points), 1)))
     support = points[best]
     if min(np.ptp(support[:, :2], axis=0)) < 0.025:
-        raise ValueError('桌面点覆盖范围不足')
+        fail('桌面点覆盖范围不足', point_count=int(len(points)),
+             inlier_count=int(best.sum()), inlier_ratio=float(best.mean()),
+             xy_extent_m=np.ptp(support[:, :2], axis=0).tolist())
     design = np.column_stack((support[:, :2], np.ones(len(support))))
     plane, _, _, _ = np.linalg.lstsq(design, support[:, 2], rcond=None)
-    if np.linalg.norm(plane[:2]) > math.tan(math.radians(10)):
-        raise ValueError('桌面法向与基座 Z 轴偏差过大')
+    residuals = support[:, 2] - design @ plane
+    normal = np.array([-plane[0], -plane[1], 1.0], dtype=float)
+    normal /= np.linalg.norm(normal)
+    normal_angle_deg = math.degrees(math.acos(float(np.clip(normal[2], -1.0, 1.0))))
+    metrics = {
+        'point_count': int(len(points)),
+        'inlier_count': int(best.sum()),
+        'inlier_ratio': float(best.mean()),
+        'rmse_m': float(np.sqrt(np.mean(residuals ** 2))),
+        'median_abs_residual_m': float(np.median(np.abs(residuals))),
+        'normal_base': normal.tolist(),
+        'normal_angle_deg': normal_angle_deg,
+        'plane_z_coefficients': plane.tolist(),
+        'xy_bounds_m': np.column_stack((support[:, :2].min(axis=0),
+                                        support[:, :2].max(axis=0))).tolist(),
+    }
+    extent = np.ptp(support[:, :2], axis=0)
+    metrics['support_xy_extent_m'] = extent.tolist()
+    metrics['predicted_height_span_over_support_m'] = float(
+        abs(plane[0]) * extent[0] + abs(plane[1]) * extent[1])
+    if isinstance(diagnostics, dict):
+        diagnostics.update(metrics)
+    if normal_angle_deg > 10.0:
+        fail('桌面法向与基座 Z 轴偏差过大', **metrics)
     return plane
 
 
@@ -71,13 +107,17 @@ def height_above_table(points, plane):
 
 def fit_circle(xy, nominal_radius, radius_tolerance, diagnostics=None):
     def fail(message):
-        if diagnostics is not None:
+        if isinstance(diagnostics, list):
             diagnostics.append(message)
+        elif isinstance(diagnostics, dict):
+            diagnostics['error'] = message
         return None
 
     if len(xy) < 24:
         return fail(f'截面点数 {len(xy)} < 24')
+    input_point_count = int(len(xy))
     xy = xy[np.linspace(0, len(xy) - 1, min(len(xy), 1000), dtype=int)]
+    fit_point_count = int(len(xy))
     origin = np.median(xy, axis=0)
     xy = xy - origin
     rng = np.random.default_rng(0)
@@ -146,6 +186,19 @@ def fit_circle(xy, nominal_radius, radius_tolerance, diagnostics=None):
                 f'要求至少95° ({arc_rejections}/240次假设未达标)')
         if degenerate_samples:
             reasons.append(f'退化取样{degenerate_samples}/240次')
+        if isinstance(diagnostics, dict):
+            diagnostics.update({
+                'point_count': int(len(xy)),
+                'input_point_count': input_point_count,
+                'best_inlier_count': best_inlier_count,
+                'best_inlier_ratio': float(best_inlier_count / len(xy)),
+                'required_inlier_count': int(math.ceil(inlier_required)),
+                'maximum_tested_arc_coverage_deg': math.degrees(maximum_arc_span),
+                'degenerate_samples': degenerate_samples,
+                'radius_rejections': radius_rejections,
+                'inlier_rejections': inlier_rejections,
+                'arc_rejections': arc_rejections,
+            })
         return fail('RANSAC未找到合格圆：' + '；'.join(reasons))
     _, inliers = best
     support = xy[inliers]
@@ -176,31 +229,71 @@ def fit_circle(xy, nominal_radius, radius_tolerance, diagnostics=None):
             break
 
     if abs(radius - nominal_radius) > radius_tolerance:
+        if isinstance(diagnostics, dict):
+            diagnostics.update({'point_count': int(len(xy)),
+                                'diameter_m': float(radius * 2.0),
+                                'center_xy_m': (center + origin).tolist()})
         return fail(
             f'精修半径 {radius * 1000:.1f} mm 超出名义半径 '
             f'{nominal_radius * 1000:.1f}±{radius_tolerance * 1000:.1f} mm')
     refined_errors = np.abs(np.linalg.norm(xy - center, axis=1) - radius)
     refined_inliers = refined_errors < 0.003
     if refined_inliers.sum() < inlier_required:
+        if isinstance(diagnostics, dict):
+            diagnostics.update({
+                'point_count': fit_point_count,
+                'inlier_count': int(refined_inliers.sum()),
+                'input_point_count': input_point_count,
+                'inlier_ratio': float(refined_inliers.sum() / fit_point_count),
+                'required_inlier_count': int(math.ceil(inlier_required)),
+                'center_xy_m': (center + origin).tolist(),
+                'diameter_m': float(radius * 2.0),
+            })
         return fail(
             f'精修后径向误差<3 mm的内点为{int(refined_inliers.sum())}个，'
             f'要求至少{math.ceil(inlier_required)}个')
+    refined_support = xy[refined_inliers] - center
+    refined_angles = np.sort(np.arctan2(refined_support[:, 1], refined_support[:, 0]))
+    arc_span = (2 * math.pi -
+                np.diff(np.r_[refined_angles, refined_angles[0] + 2 * math.pi]).max())
+    if isinstance(diagnostics, dict):
+        inlier_errors = refined_errors[refined_inliers]
+        diagnostics.update({
+            'point_count': fit_point_count,
+            'input_point_count': input_point_count,
+            'inlier_count': int(refined_inliers.sum()),
+            'inlier_ratio': float(refined_inliers.sum() / fit_point_count),
+            'radial_rmse_m': float(np.sqrt(np.mean(inlier_errors ** 2))),
+            'radial_median_abs_error_m': float(np.median(inlier_errors)),
+            'arc_coverage_deg': math.degrees(arc_span),
+            'center_xy_m': (center + origin).tolist(),
+            'diameter_m': float(radius * 2.0),
+        })
     return (center + origin, radius, int(refined_inliers.sum()))
 
 
-def crucible_geometry(points, plane, sizes):
+def crucible_geometry(points, plane, sizes, *, table_z_reference_m=None,
+                      table_z_reference_tolerance_m=None,
+                      table_plane_diagnostics=None,
+                      table_geometry='unknown'):
+    input_point_count = int(len(points))
     heights = height_above_table(points, plane)
     above = (heights > 0.005) & (heights < 0.085)
     if above.sum() < 45:
-        raise UncertainCrucible('桌面以上有效点不足')
+        raise UncertainCrucible(
+            f'桌面以上有效点不足（输入 {input_point_count}，有效 {int(above.sum())}，要求45）',
+            diagnostics={'effective_depth_point_count': input_point_count,
+                         'object_height_point_count': int(above.sum())})
     points, heights = points[above], heights[above]
     measured_height = float(np.percentile(heights, 97))
+    height_tolerance_m = 0.015
     matches = []
     fit_failures = []
+    fit_attempts = []
     for name, profile in sizes.items():
         height = float(profile['height_m'])
         radius = float(profile['diameter_m']) * 0.5
-        if abs(measured_height - height) > 0.010:
+        if abs(measured_height - height) > height_tolerance_m:
             continue
         # Prefer the rim. A second slice can recover the centre if the rim is occluded.
         slices = (
@@ -209,34 +302,95 @@ def crucible_geometry(points, plane, sizes):
         )
         for slice_name, low, high in slices:
             slice_xy = points[(heights >= low) & (heights <= high), :2]
-            fit_diagnostics = []
+            fit_diagnostics = {}
+            fit_diagnostics['effective_depth_point_count'] = input_point_count
+            fit_diagnostics['object_height_point_count'] = int(len(points))
+            fit_diagnostics['slice_point_count'] = int(len(slice_xy))
             circle = fit_circle(slice_xy, radius, 0.010, fit_diagnostics)
+            fit_attempts.append({
+                'size': name, 'slice': slice_name,
+                'slice_height_range_m': [low, high],
+                **fit_diagnostics,
+            })
             if circle is None:
-                failure = (fit_diagnostics[0] if fit_diagnostics else '未知拟合失败')
+                failure = fit_diagnostics.get('error', '未知拟合失败')
                 fit_failures.append(
                     f'{name}{slice_name}截面[{low * 1000:.1f}, '
                     f'{high * 1000:.1f}] mm，{failure}')
                 continue
             xy, fitted_radius, inliers = circle
-            score = (abs(measured_height - height) / 0.010 +
+            score = (abs(measured_height - height) / height_tolerance_m +
                      abs(fitted_radius - radius) / 0.010)
-            matches.append((score, name, height, xy, fitted_radius, inliers))
+            matches.append((score, name, height, xy, fitted_radius, inliers,
+                            slice_name, fit_diagnostics))
             break
-    if not matches and any(abs(measured_height - float(profile['height_m'])) <= 0.010
-                           for profile in sizes.values()):
+    if not matches and any(
+            abs(measured_height - float(profile['height_m'])) <= height_tolerance_m
+            for profile in sizes.values()):
         detail = '；'.join(fit_failures) if fit_failures else '没有可用截面点'
         raise UncertainCrucible(
-            f'高度接近坩埚规格，但圆截面拟合不可靠：{detail}')
+            f'高度接近坩埚规格，但圆截面拟合不可靠：{detail}',
+            diagnostics={'effective_depth_point_count': input_point_count,
+                         'object_height_point_count': int(len(points)),
+                         'measured_height_m': measured_height,
+                         'fit_attempts': fit_attempts})
     if not matches:
         raise ValueError(f'高度 {measured_height * 1000:.1f} mm 或圆截面与坩埚规格不符')
     matches.sort(key=lambda match: match[0])
+    fits = []
+    for score, name, height, xy, radius, inliers, slice_name, fit_quality in matches:
+        fitted_table_z = float(xy @ plane[:2] + plane[2])
+        table_z = fitted_table_z
+        table_source = 'rgbd_plane'
+        reference_delta_m = None
+        if table_z_reference_m is not None:
+            reference_delta_m = fitted_table_z - float(table_z_reference_m)
+            if table_geometry == 'horizontal':
+                if (table_z_reference_tolerance_m is None or
+                        not math.isfinite(float(table_z_reference_tolerance_m)) or
+                        float(table_z_reference_tolerance_m) <= 0.0):
+                    raise ValueError('已验证水平桌面需要有效的高度差容限')
+                if abs(reference_delta_m) > float(table_z_reference_tolerance_m):
+                    raise UncertainCrucible(
+                        f'桌面拟合高度 {fitted_table_z * 1000:.1f} mm 与已知基准 '
+                        f'{float(table_z_reference_m) * 1000:.1f} mm 相差 '
+                        f'{reference_delta_m * 1000:+.1f} mm，'
+                        f'超过 {float(table_z_reference_tolerance_m) * 1000:.1f} mm，'
+                        '未使用固定值覆盖点云结果')
+                table_z = float(table_z_reference_m)
+                table_source = 'verified_horizontal_reference'
+        fit_quality = dict(fit_quality)
+        fit_quality['slice'] = slice_name
+        geometry = {
+            'xyz': [*xy.tolist(), table_z + height * 0.5],
+            'table_z': table_z,
+            'fitted_table_z': fitted_table_z,
+            'table_reference_delta_m': reference_delta_m,
+            'table_z_source': table_source,
+            'size': name,
+            'radius_m': radius,
+            'height_m': height,
+            'measured_height_m': measured_height,
+            'effective_depth_point_count': input_point_count,
+            'object_height_point_count': int(len(points)),
+            'height_source': 'nominal',
+            'circle_inliers': inliers,
+            'circle_quality': fit_quality,
+            'table_plane_quality': dict(table_plane_diagnostics or {}),
+        }
+        fits.append((score, geometry))
     if len(matches) > 1 and matches[1][0] - matches[0][0] < 0.25:
-        raise UncertainCrucible('两种型号的点云拟合结果接近')
-    _, name, height, xy, radius, inliers = matches[0]
-    table_z = float(xy @ plane[:2] + plane[2])
-    return {'xyz': [*xy.tolist(), table_z + height * 0.5], 'table_z': table_z,
-            'size': name, 'radius_m': radius, 'height_m': height,
-            'measured_height_m': measured_height, 'circle_inliers': inliers}
+        detail = '，'.join(
+            f'{fit["size"]} 评分 {score:.3f}、直径 {fit["radius_m"] * 2000:.1f} mm'
+            for score, fit in fits)
+        raise UncertainCrucible(
+            f'两种型号的点云拟合结果接近（实测高度 {measured_height * 1000:.1f} mm，'
+            f'{detail}）', [fit for _, fit in fits],
+            diagnostics={'effective_depth_point_count': input_point_count,
+                         'object_height_point_count': int(len(points)),
+                         'measured_height_m': measured_height,
+                         'fit_attempts': fit_attempts})
+    return fits[0][1]
 
 
 def chips_geometry(points, plane, thickness):

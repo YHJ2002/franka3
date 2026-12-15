@@ -1,3 +1,6 @@
+import os
+
+from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration
@@ -6,6 +9,9 @@ from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
+    package_share = get_package_share_directory('grasp_simulation')
+    clearance_diagnostics_dir = os.path.normpath(os.path.join(
+        package_share, '..', '..', 'logs', 'grasp_clearance_diagnostics'))
     return LaunchDescription([
         DeclareLaunchArgument('use_sim_time', default_value='false'),
         DeclareLaunchArgument('auto_start', default_value='false'),
@@ -42,9 +48,11 @@ def generate_launch_description():
         DeclareLaunchArgument('require_object_contact_feedback', default_value='false'),
         DeclareLaunchArgument('gripper_close_mode', default_value='position'),
         DeclareLaunchArgument(
-            'grasp_direction_yaws_deg',
-            default_value='-45,-22.5,0,22.5,45,67.5,90,112.5'),
+            'opening_axis_absolute_angles_deg',
+            default_value='0,22.5,45,67.5,90,112.5,135'),
         DeclareLaunchArgument('scene_obstacles_json', default_value='[]'),
+        DeclareLaunchArgument(
+            'clearance_diagnostics_dir', default_value=clearance_diagnostics_dir),
         DeclareLaunchArgument('full_cartesian_grasp_evaluation', default_value='false'),
         DeclareLaunchArgument('attach_object_for_planning', default_value='true'),
         DeclareLaunchArgument('gripper_collision_boxes_json', default_value='[]'),
@@ -103,9 +111,12 @@ def generate_launch_description():
                 'require_object_contact_feedback': ParameterValue(
                     LaunchConfiguration('require_object_contact_feedback'), value_type=bool),
                 'gripper_close_mode': LaunchConfiguration('gripper_close_mode'),
-                'grasp_direction_yaws_deg': LaunchConfiguration('grasp_direction_yaws_deg'),
+                'opening_axis_absolute_angles_deg': LaunchConfiguration(
+                    'opening_axis_absolute_angles_deg'),
                 'scene_obstacles_json': ParameterValue(
                     LaunchConfiguration('scene_obstacles_json'), value_type=str),
+                'clearance_diagnostics_dir': ParameterValue(
+                    LaunchConfiguration('clearance_diagnostics_dir'), value_type=str),
                 'full_cartesian_grasp_evaluation': ParameterValue(
                     LaunchConfiguration('full_cartesian_grasp_evaluation'), value_type=bool),
                 'attach_object_for_planning': ParameterValue(

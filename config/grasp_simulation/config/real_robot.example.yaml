@@ -49,8 +49,24 @@ camera:
   handeye_median_translation_residual_mm: null
   handeye_median_rotation_residual_deg: null
 
+wrist_camera:
+  serial: ''
+  base_z_compensation_m: 0.0
+  width: 640
+  height: 480
+  fps: 30
+  image_topic: /wrist_camera/color/image_raw
+  aligned_depth_topic: /wrist_camera/aligned_depth_to_color/image_raw
+  camera_info_topic: /wrist_camera/color/camera_info
+  optical_frame: wrist_camera_color_optical_frame
+  localization_frame_count: 5
+  localization_min_valid_frames: 3
+  settle_duration_s: 0.5
+  settle_joint_range_rad: 0.005
+
 workcell:
   table_geometry: unknown
+  table_reference_z_m: -0.030
   cup_geometry:
     height_m: 0.09470
     diameter_m: 0.07650

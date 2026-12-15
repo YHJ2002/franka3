@@ -55,6 +55,7 @@ def generate_launch_description():
         cmd=['/usr/bin/python3', '-B', os.path.join(package_share, 'ui', 'server.py'),
              '--profile', profile_path, '--port', LaunchConfiguration('ui_port'),
              '--crucible-vision-mode', LaunchConfiguration('crucible_vision_mode'),
+             '--grasp-planner', LaunchConfiguration('grasp_planner'),
              '--open-browser', LaunchConfiguration('open_browser')],
         name='franka_workbench',
         output='screen',
@@ -120,7 +121,7 @@ def generate_launch_description():
             'table_collision_id': 'work_table_top',
             'require_object_contact_feedback': 'false',
             'gripper_close_mode': 'position',
-            'grasp_direction_yaws_deg': '-45,-22.5,0,22.5,45,67.5,90,112.5',
+            'opening_axis_absolute_angles_deg': '0,22.5,45,67.5,90,112.5,135',
             'scene_obstacles_json': '[]',
             'attach_object_for_planning': 'false',
             'object_pose_topic': '/perception/cup_pose',
@@ -247,8 +248,9 @@ def generate_launch_description():
             'require_object_contact_feedback': 'true',
             'gripper_close_mode': crucible_grasp['gripper']['mode'],
             'scene_obstacles_json': '[]',
-            'grasp_direction_yaws_deg': ','.join(
-                str(value) for value in crucible_grasp['yaw_angles_deg']),
+            'opening_axis_absolute_angles_deg': ','.join(
+                str(value) for value in
+                crucible_grasp['opening_axis_absolute_angles_deg']),
             'full_cartesian_grasp_evaluation': 'true',
             'gripper_collision_boxes_json': json.dumps(
                 crucible_grasp['gripper_collision_boxes_tcp']),
