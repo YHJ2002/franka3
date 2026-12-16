@@ -31,21 +31,33 @@ grasp:
   dense_scene_collision_check: true
   scene_obstacle_margin_m: 0.0
   minimum_clearance_m: 0.005
-  wrist_match_max_distance_m: 0.060
-  wrist_match_ambiguity_margin_m: 0.015
+  wrist_obstacle_track_merge_distance_m: 0.015
+  wrist_match_position_weight: 1.0
+  wrist_match_neighbor_weight: 1.0
+  wrist_match_position_scale_m: 0.060
+  wrist_match_neighbor_distance_scale_m: 0.040
+  wrist_match_neighbor_bearing_scale_rad: 0.5235987755982988
+  wrist_match_unmatched_neighbor_cost: 2.0
   cartesian_max_step_m: 0.003
   revolute_jump_threshold_rad: 0.20
   pregrasp_joint_tolerance_rad: 0.005
   validated_path_start_tolerance_rad: 0.020
-  # Robotiq proxy in the calibrated TCP frame. Each finger is 10 mm thick
+  # Robotiq proxy in the calibrated TCP frame. Each finger is 20 mm thick
   # along TCP Y, the gripper opening axis.
   gripper_collision_boxes_tcp:
     - center_m: [0.0, 0.0, -0.115]
       size_m: [0.085, 0.140, 0.080]
     - center_m: [0.0, 0.054, -0.035]
-      size_m: [0.022, 0.010, 0.040]
+      size_m: [0.025, 0.020, 0.040]
     - center_m: [0.0, -0.054, -0.035]
-      size_m: [0.022, 0.010, 0.040]
+      size_m: [0.025, 0.020, 0.040]
+  # Expanded fingertip envelope used only to break ties between candidates
+  # whose actual-model left and right outward searches are both unobstructed.
+  gripper_directional_envelope_boxes_tcp:
+    - center_m: [0.0, 0.054, -0.035]
+      size_m: [0.040, 0.030, 0.050]
+    - center_m: [0.0, -0.054, -0.035]
+      size_m: [0.040, 0.030, 0.050]
   execution_enabled: true
   gripper:
     mode: contact

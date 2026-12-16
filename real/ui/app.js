@@ -36,6 +36,7 @@ const tasks = Object.fromEntries(
     name, { mode: 'a', camera: 'fixed', a: null, b: null, drafts: {}, frame: null, detection: null, pickSequence: 0,
       operation: name === 'crucible' ? 'return' : 'both',
       size: name === 'crucible' ? 'large' : 'small',
+      graspAngle: 'auto',
       textResult: null, locateSequence: 0, textSource: 'rs',
       phrase: name === 'crucible' ? 'ceramic crucible' : name === 'live' ? 'the object on the table' : '' },
   ])
@@ -1048,6 +1049,10 @@ function mount() {
         ${coordinateFields('a', '抓取目标 A', true)}
         ${coordinateFields('b', '放置中心 B', false)}
         <section class="side-section">
+          <label class="field">抓取方向<select id="crucible-grasp-angle">
+            <option value="auto">自动优选角度</option>
+          </select></label>
+          <p class="metadata text-hint">固定角度仍会经过 IK、路径和碰撞检查。</p>
           <h2>任务模式</h2>
           <div id="task-modes" class="button-row task-mode-buttons" role="group" aria-label="坩埚任务模式">
             ${Object.entries(crucibleOperations).map(([key, op]) => `<button type="button" value="${key}">${op.label}</button>`).join('')}
@@ -1056,7 +1061,7 @@ function mount() {
         </section>
         <section class="side-section">
           <h2>坩埚抓取位姿</h2>
-          <p class="metadata">评估 4 个唯一夹持轴方向，分别检查两侧夹指净距及下降、闭合和抬升碰撞。</p>
+          <p class="metadata">按所选角度评估夹持轴，检查两侧夹指净距及下降、闭合和抬升碰撞。</p>
           <p class="metadata" id="crucible-pose-state"></p>
         </section>
         <div class="button-row">
@@ -1107,6 +1112,9 @@ function mount() {
       renderCruciblePage();
       overlay();
       message('坩埚型号已更改，请按新型号重新识别');
+    };
+    $('crucible-grasp-angle').onchange = event => {
+      tasks.crucible.graspAngle = event.target.value;
     };
     bindPointFields('a');
     $('point-a').querySelectorAll('input').forEach(input => { input.readOnly = true; });
@@ -1561,6 +1569,22 @@ function renderPoints() {
 function renderCruciblePage() {
   if (page !== 'crucible' || !$('crucible-scan-state')) return;
   const task = tasks.crucible;
+  const angleSelect = $('crucible-grasp-angle');
+  if (angleSelect) {
+    const configuredAngles = status.crucible_defaults?.opening_axis_absolute_angles_deg || [];
+    const optionsKey = configuredAngles.join(',');
+    if (angleSelect.dataset.configuredAngles !== optionsKey) {
+      angleSelect.replaceChildren(new Option('自动优选角度', 'auto'));
+      for (const angle of configuredAngles) {
+        const value = Number(angle);
+        angleSelect.add(new Option(`${value}°`, String(value)));
+      }
+      angleSelect.dataset.configuredAngles = optionsKey;
+    }
+    const selectedAngle = String(task.graspAngle || 'auto');
+    angleSelect.value = [...angleSelect.options].some(option => option.value === selectedAngle) ?
+      selectedAngle : 'auto';
+  }
   const taskMode = crucibleOperations[task.operation];
   const result = task.textResult;
   const count = result ? (result.candidate_count ?? (result.targets || []).length) : 0;
@@ -1587,7 +1611,7 @@ function renderCruciblePage() {
         (value * 1000).toFixed(1)).join(' / ');
       localizationState.textContent = fixedXYZ && preObservationXYZ ?
         `固定相机粗定位 ID #${localization.fixed_target_id} · ${fixedXYZ} mm · ` +
-          `预观察 TCP XYZ ${preObservationXYZ} mm（Z+150 mm，沿用初始目标姿态）` :
+          `预观察 TCP XYZ ${preObservationXYZ} mm（Z+200 mm，沿用初始目标姿态）` :
         '双相机定位：正在移动到预观察位置';
     } else if (localization && localization.state === 'refined') {
       const target = localization.objects.find(item => item.number === task.a?.targetNumber);
@@ -1595,23 +1619,16 @@ function renderCruciblePage() {
       const radialRmse = circleQuality.length ?
         circleQuality.reduce((sum, quality) => sum + (quality.radial_rmse_m || 0), 0) /
           circleQuality.length * 1000 : null;
-      const marginText = value => value === null || value === undefined ?
-        '无次近候选' : `${value.toFixed(1)} mm`;
       const matchInfo = target ?
         ` · 腕部检测 ID #${target.wrist_id} · 匹配XY ${target.match_distance_mm.toFixed(1)} mm · ` +
-          `唯一余量固定/腕部 ${marginText(target.fixed_uniqueness_margin_mm)}/` +
-          `${marginText(target.wrist_uniqueness_margin_mm)} · 双向唯一通过 · ` +
+          `匹配代价 位置/邻锅/总计 ${target.position_cost.toFixed(2)}/` +
+          `${target.neighbor_cost.toFixed(2)}/${target.total_cost.toFixed(2)} · ` +
           `桌面基准偏差固定/腕部 ${target.fixed_table_reference_delta_mm.toFixed(1)}/` +
           `${target.wrist_table_reference_delta_mm.toFixed(1)} mm` : '';
       const tableQuality = localization.table_reference_quality;
-      const neighborRecords = localization.objects.filter(item =>
-        item.number !== null && item.number !== target?.number);
-      const neighborSummary = neighborRecords.length ?
-        ` · 邻锅 ${neighborRecords.map(item => item.refined_xyz ?
-          `固定#${item.fixed_id}↔腕部#${item.wrist_id}` :
-          `固定#${item.fixed_id}保留原障碍`).join('，')}` : '';
       const wristObstacleCount = localization.objects.filter(item =>
-        item.status === '腕部相机新增邻锅').length;
+        item.camera === 'wrist' && item.number === null).length;
+      const neighborSummary = ` · 腕部相机障碍物 ${wristObstacleCount} 个，直接用于避碰`;
       localizationState.textContent = target ?
         `双相机定位完成 · 固定相机 ${target.coarse_xyz.map(value => (value * 1000).toFixed(1)).join(' / ')} mm · ` +
           `腕部相机 ${target.refined_xyz.map(value => (value * 1000).toFixed(1)).join(' / ')} mm · ` +
@@ -1619,7 +1636,6 @@ function renderCruciblePage() {
           `最终抓取采用腕部中位数 XYZ${matchInfo}` +
           (tableQuality ? ` · 腕部桌面基准偏差 ${(tableQuality.delta_m * 1000).toFixed(1)} mm` : '') +
           neighborSummary +
-          (wristObstacleCount ? ` · 新增腕部障碍 ${wristObstacleCount}` : '') +
           (target.std_xyz_mm ? ` · ${target.frame_count}帧标准差 ${target.std_xyz_mm.map(value => value.toFixed(2)).join(' / ')} mm` : '') +
           (radialRmse !== null ? ` · 圆拟合平均RMSE ${radialRmse.toFixed(2)} mm` : '') :
         '双相机定位完成，邻锅碰撞场景已更新';
@@ -1659,7 +1675,9 @@ async function startCrucibleTask() {
     return;
   }
   const targetLabel = task.a && task.a.targetNumber ? `坩埚 #${task.a.targetNumber}` : '画面点选的坩埚';
-  if (!window.confirm(`启动“${taskMode.label}”，目标为${targetLabel}？`)) return;
+  const selectedAngle = $('crucible-grasp-angle').value;
+  const angleLabel = selectedAngle === 'auto' ? '自动优选抓取方向' : `固定抓取方向 ${selectedAngle}°`;
+  if (!window.confirm(`启动“${taskMode.label}”，目标为${targetLabel}，${angleLabel}？`)) return;
   const start = $('crucible-start');
   start.disabled = true;
   try {
@@ -1668,6 +1686,7 @@ async function startCrucibleTask() {
       task_mode: task.operation,
       crucible_size: $('crucible-size').value,
       target_number: task.a && task.a.targetNumber || null,
+      grasp_angle_deg: selectedAngle === 'auto' ? null : Number(selectedAngle),
       image_frame: task.textResult?.id,
       placement_xyz: task.b && task.b.xyz || null,
     });

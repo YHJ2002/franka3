@@ -1736,21 +1736,23 @@ class Console(Node):
         self.add_log(f'{camera} 相机定位验证报告已保存 · {report_path}')
         return str(report_path)
 
-    def _observation_scene(self, detections, target_number):
+    def _observation_scene(self, detections, target_number,
+                           include_crucibles=False):
         sizes = self.crucible_config['sizes']
         geometries = []
-        for item in detections:
-            geometry = item['geometry']
-            size = sizes[geometry['size']]
-            height = max(float(size['height_m']),
-                         float(geometry['measured_height_m']))
-            radius = max(float(size['diameter_m']) * 0.5,
-                         float(geometry['radius_m']))
-            if geometry.get('localization_status') == 'unresolved_coarse_obstacle':
-                radius += float(geometry.get('position_uncertainty_radius_m', 0.0))
-            center = [float(geometry['xyz'][0]), float(geometry['xyz'][1]),
-                      float(geometry['table_z']) + height * 0.5]
-            geometries.append((item['number'], center, radius, height))
+        if include_crucibles:
+            for item in detections:
+                geometry = item['geometry']
+                size = sizes[geometry['size']]
+                height = max(float(size['height_m']),
+                             float(geometry['measured_height_m']))
+                radius = max(float(size['diameter_m']) * 0.5,
+                             float(geometry['radius_m']))
+                if geometry.get('localization_status') == 'unresolved_coarse_obstacle':
+                    radius += float(geometry.get('position_uncertainty_radius_m', 0.0))
+                center = [float(geometry['xyz'][0]), float(geometry['xyz'][1]),
+                          float(geometry['table_z']) + height * 0.5]
+                geometries.append((item['number'], center, radius, height))
 
         table_z = float(np.median([
             item['geometry']['table_z'] for item in detections]))
@@ -1793,23 +1795,24 @@ class Console(Node):
 
         world_objects = [table]
         obstacle_index = 0
-        for number, center, radius, height in geometries:
-            collision = CollisionObject()
-            collision.header.frame_id = BASE_FRAME
-            if number == target_number:
-                collision.id = 'selected_crucible'
-            else:
-                collision.id = f'crucible_obstacle_{obstacle_index}'
-                obstacle_index += 1
-            collision.operation = CollisionObject.ADD
-            cylinder = SolidPrimitive(
-                type=SolidPrimitive.CYLINDER, dimensions=[height, radius])
-            pose = PoseStamped().pose
-            pose.position.x, pose.position.y, pose.position.z = center
-            pose.orientation.w = 1.0
-            collision.primitives = [cylinder]
-            collision.primitive_poses = [pose]
-            world_objects.append(collision)
+        if include_crucibles:
+            for number, center, radius, height in geometries:
+                collision = CollisionObject()
+                collision.header.frame_id = BASE_FRAME
+                if number == target_number:
+                    collision.id = 'selected_crucible'
+                else:
+                    collision.id = f'crucible_obstacle_{obstacle_index}'
+                    obstacle_index += 1
+                collision.operation = CollisionObject.ADD
+                cylinder = SolidPrimitive(
+                    type=SolidPrimitive.CYLINDER, dimensions=[height, radius])
+                pose = PoseStamped().pose
+                pose.position.x, pose.position.y, pose.position.z = center
+                pose.orientation.w = 1.0
+                collision.primitives = [cylinder]
+                collision.primitive_poses = [pose]
+                world_objects.append(collision)
 
         attached = AttachedCollisionObject()
         attached.link_name = self.moveit_config.get('attachment_link', 'fr3_link8')
@@ -1958,7 +1961,10 @@ class Console(Node):
             raise Unavailable('MoveIt场景、逆运动学、关节规划或机械臂接口未就绪')
         self.add_log('双相机定位：移动前清理并确认旧的观察碰撞场景')
         self._clear_observation_scene()
-        self._observation_scene(detections, int(target_number))
+        self.add_log(
+            '腕部观察前的临时场景只加入工作台和夹爪模型，不把固定相机坩埚候选作为障碍物')
+        self._observation_scene(
+            detections, int(target_number), include_crucibles=False)
         status = self.status()
         if not status['arm']:
             raise Unavailable('腕部观察位姿规划需要新鲜的关节状态')
@@ -1970,7 +1976,7 @@ class Console(Node):
         pre_observation_tcp_xyz = np.asarray(target_geometry['xyz'], dtype=float).copy()
         if pre_observation_tcp_xyz.shape != (3,) or not np.isfinite(pre_observation_tcp_xyz).all():
             raise Unavailable('固定相机粗定位XYZ无效，无法计算预观察位置')
-        pre_observation_tcp_xyz[2] += 0.150
+        pre_observation_tcp_xyz[2] += 0.200
         with self.lock:
             self.crucible_localization.update({
                 'state': 'observing',
@@ -2053,7 +2059,7 @@ class Console(Node):
         self.add_log(
             '双相机定位：MoveIt先对预观察位求IK，再用'
             f'{plan.planner_id}规划单条关节空间路径，'
-            'TCP目标按固定相机目标XYZ的Z+150 mm计算，'
+            'TCP目标按固定相机目标XYZ的Z+200 mm计算，'
             f'目标 {pre_observation_tcp_xyz * 1000.0} mm；'
             '目标四元数沿用规划起始关节状态的正运动学结果')
         self._execute_observation_trajectory(trajectory)
@@ -2172,21 +2178,65 @@ class Console(Node):
         for frame, refined, associated in frame_results:
             candidate = next((item for item in associated['targets']
                               if item['number'] == target_number), None)
-            if candidate and candidate.get('localization_status') != 'unresolved':
+            if (candidate and candidate.get('localization_source') == 'wrist_rgbd' and
+                    candidate.get('localization_status') == 'reliable'):
                 target_samples.append((frame, refined, candidate['geometry']))
         if len(target_samples) < minimum_frames:
-            raise Unavailable(
-                f'腕部相机只有 {len(target_samples)}/{minimum_frames} 帧可靠定位到目标，停止抓取')
+            if frame_results:
+                scan_result = frame_results[-1][2]
+            selected_result = next(
+                item for item in scan_result['targets']
+                if item['number'] == target_number)
+            selected_result['geometry'] = copy.deepcopy(
+                coarse_geometries[target_number])
+            selected_result['localization_source'] = 'fixed_fallback'
+            selected_result['localization_status'] = 'fallback_fixed'
+            scan_result['target_match_status'] = 'fallback_fixed'
+            scan_result['target_match_reason'] = (
+                f'腕部有效目标帧 {len(target_samples)}/{minimum_frames}，'
+                '保留固定相机目标位置')
+            scan_result['target_multiframe_quality'] = {
+                'valid_frame_count': len(target_samples),
+                'required_frame_count': minimum_frames,
+                'fallback': 'fallback_fixed',
+            }
+            scan_result['refined_obstacles'], obstacle_localization = (
+                self._aggregate_refined_obstacles(frame_results))
+            scan_result['localization'] = [
+                item for item in scan_result.get('localization', [])
+                if item.get('number') == target_number] + obstacle_localization
+            target_fallback_recorded = False
+            for localization in scan_result.get('localization', []):
+                if localization.get('number') == target_number:
+                    localization['status'] = 'fallback_fixed'
+                    localization['fallback_reason'] = scan_result[
+                        'target_match_reason']
+                    target_fallback_recorded = True
+            if not target_fallback_recorded:
+                scan_result.setdefault('localization', []).append({
+                    'number': target_number, 'fixed_id': target_number,
+                    'coarse_xyz': coarse_geometries[target_number]['xyz'],
+                    'refined_xyz': None, 'status': 'fallback_fixed',
+                    'fallback_reason': scan_result['target_match_reason'],
+                })
+            with self.lock:
+                self.crucible_localization.update(
+                    state='refined', objects=scan_result.get('localization', []),
+                    error=None, target_match_status='fallback_fixed')
+            self.add_log(scan_result['target_match_reason'], 'WARN')
+            self._save_crucible_localization_report(
+                scan_result, state='refined', wrist_diagnostics=wrist_diagnostics)
+            return scan_result
 
         target_positions = np.asarray([
             geometry['xyz'] for _, _, geometry in target_samples], dtype=float)
         median_xyz = np.median(target_positions, axis=0)
         mad_xyz = np.median(np.abs(target_positions - median_xyz), axis=0)
-        robust_limit = np.maximum(3.0 * 1.4826 * mad_xyz, 1e-9)
-        inliers = np.all(np.abs(target_positions - median_xyz) <= robust_limit, axis=1)
-        if int(inliers.sum()) < minimum_frames:
-            raise Unavailable(
-                f'腕部多帧定位剔除异常帧后只剩 {int(inliers.sum())}/{minimum_frames} 帧')
+        # Frame-to-frame target association already selects the best wrist
+        # candidate independently in each synchronized frame. Use the median
+        # of all accepted target frames as requested, without a second gate
+        # that could reject a valid target because of tied/zero MAD values.
+        inliers = np.ones(len(target_samples), dtype=bool)
         stable_positions = target_positions[inliers]
         position_std = np.std(stable_positions, axis=0)
         table_reference_z = float(self.workcell_config.get(
@@ -2215,66 +2265,44 @@ class Console(Node):
             'diagnostic_only': True,
         }
         scan_result['target_multiframe_quality'] = target_multiframe_quality
-        for item in scan_result['targets']:
-            samples = []
-            for frame, _, associated in frame_results:
-                match = next((candidate for candidate in associated['targets']
-                              if candidate['number'] == item['number']), None)
-                if match and match.get('localization_status') != 'unresolved':
-                    samples.append((frame, match['geometry']))
-            if len(samples) < minimum_frames:
-                if item['number'] == target_number:
-                    raise Unavailable('腕部多帧结果中目标有效帧数不足')
-                item['geometry'] = coarse_geometries[item['number']]
-                continue
-            positions = np.asarray([sample['xyz'] for _, sample in samples], dtype=float)
-            median = np.median(positions, axis=0)
-            deviations = np.median(np.abs(positions - median), axis=0)
-            inlier_limit = np.maximum(3.0 * 1.4826 * deviations, 1e-9)
-            keep = np.all(np.abs(positions - median) <= inlier_limit, axis=1)
-            if int(keep.sum()) < minimum_frames:
-                if item['number'] == target_number:
-                    raise Unavailable('腕部多帧目标位置波动过大，异常帧剔除后数据不足')
-                item['geometry'] = coarse_geometries[item['number']]
-                continue
-            stable = positions[keep]
-            standard_deviation = np.std(stable, axis=0)
-            kept_sample_index = int(np.flatnonzero(keep)[0])
-            item['geometry'] = copy.deepcopy(samples[kept_sample_index][1])
-            item['geometry']['xyz'] = np.median(stable, axis=0).tolist()
-            item['geometry']['table_z'] = float(np.median([
-                sample['table_z'] for (_, sample), accepted in zip(samples, keep) if accepted]))
-            item['geometry']['fitted_table_z'] = float(np.median([
-                sample['fitted_table_z'] for (_, sample), accepted in zip(samples, keep)
-                if accepted]))
-            item['geometry']['multiframe_quality'] = {
-                'sample_count': len(samples), 'inlier_count': int(keep.sum()),
-                'std_xyz_m': standard_deviation.tolist(),
-                'mad_xyz_m': np.median(np.abs(stable - np.median(stable, axis=0)), axis=0).tolist(),
-                'frame_ids': [samples[index][0]['id'] for index in np.flatnonzero(keep)],
-                'pose_sync': [samples[index][0].get('pose_sync')
-                              for index in np.flatnonzero(keep)],
-                'circle_quality_by_frame': [sample['circle_quality']
-                                            for (_, sample), accepted in zip(samples, keep)
-                                            if accepted],
-                'table_plane_quality_by_frame': [sample['table_plane_quality']
-                                                 for (_, sample), accepted in zip(samples, keep)
-                                                 if accepted],
-                'std_gate_enabled': False,
-            }
-            item['point']['xyz'] = item['geometry']['xyz']
-            item['coordinates']['rs']['xyz'] = item['geometry']['xyz']
-            for localization in scan_result['localization']:
-                if localization.get('number') == item['number']:
-                    old_xyz = np.asarray(localization['coarse_xyz'], dtype=float)
-                    new_xyz = np.asarray(item['geometry']['xyz'], dtype=float)
-                    localization.update(
-                        refined_xyz=new_xyz.tolist(),
-                        delta_xyz_mm=((new_xyz - old_xyz) * 1000.0).tolist(),
-                        distance_mm=float(np.linalg.norm(new_xyz - old_xyz) * 1000.0),
-                        frame_count=len(samples),
-                        std_xyz_mm=(standard_deviation * 1000.0).tolist(),
-                        multiframe_quality=item['geometry']['multiframe_quality'])
+        scan_result['target_match_status'] = 'wrist_selected'
+        selected_result = next(
+            item for item in scan_result['targets']
+            if item['number'] == target_number)
+        target_geometry = copy.deepcopy(target_samples[-1][2])
+        target_geometry['xyz'] = median_xyz.tolist()
+        target_geometry['table_z'] = observed_table_z
+        target_geometry['fitted_table_z'] = float(np.median([
+            geometry['fitted_table_z'] for _, _, geometry in target_samples]))
+        target_geometry['multiframe_quality'] = {
+            'sample_count': len(target_samples),
+            'inlier_count': len(target_samples),
+            'std_xyz_m': position_std.tolist(),
+            'mad_xyz_m': mad_xyz.tolist(),
+            'frame_ids': [frame['id'] for frame, _, _ in target_samples],
+            'pose_sync': [frame.get('pose_sync')
+                          for frame, _, _ in target_samples],
+            'circle_quality_by_frame': [geometry['circle_quality']
+                                        for _, _, geometry in target_samples],
+            'table_plane_quality_by_frame': [geometry['table_plane_quality']
+                                             for _, _, geometry in target_samples],
+            'std_gate_enabled': False,
+        }
+        selected_result['geometry'] = target_geometry
+        selected_result['localization_source'] = 'wrist_rgbd'
+        selected_result['localization_status'] = 'reliable'
+        selected_result['point']['xyz'] = median_xyz.tolist()
+        selected_result['coordinates']['rs']['xyz'] = median_xyz.tolist()
+        for localization in scan_result.get('localization', []):
+            if localization.get('number') == target_number:
+                old_xyz = np.asarray(localization['coarse_xyz'], dtype=float)
+                localization.update(
+                    refined_xyz=median_xyz.tolist(),
+                    delta_xyz_mm=((median_xyz - old_xyz) * 1000.0).tolist(),
+                    distance_mm=float(np.linalg.norm(median_xyz - old_xyz) * 1000.0),
+                    frame_count=len(target_samples),
+                    std_xyz_mm=(position_std * 1000.0).tolist(),
+                    multiframe_quality=target_geometry['multiframe_quality'])
 
         refined_ids = sorted({frame['id'] for frame, _, _ in frame_results})
         scan_result['refined_obstacles'], obstacle_localization = (
@@ -2309,7 +2337,8 @@ class Console(Node):
     def _aggregate_refined_obstacles(self, frame_results):
         tracks = []
         merge_distance = float(
-            self.crucible_config['grasp']['wrist_match_ambiguity_margin_m'])
+            self.crucible_config['grasp'].get(
+                'wrist_obstacle_track_merge_distance_m', 0.015))
         for frame, _, associated in frame_results:
             obstacles = associated.get('refined_obstacles', [])
             if not obstacles:
@@ -2371,118 +2400,168 @@ class Console(Node):
 
     def _associate_crucible_views(self, scan_result, refined_result, selected):
         coarse = scan_result['targets']
-        local_candidates = refined_result.get('targets', [])
+        wrist_candidates = refined_result.get('targets', [])
         grasp = self.crucible_config['grasp']
-        max_match = float(grasp['wrist_match_max_distance_m'])
-        ambiguity = float(grasp['wrist_match_ambiguity_margin_m'])
-        if (not all(math.isfinite(value) for value in (max_match, ambiguity)) or
-                max_match <= 0.0 or ambiguity <= 0.0):
-            raise Unavailable('腕部相机身份匹配配置无效')
+        position_weight = float(grasp.get('wrist_match_position_weight', 1.0))
+        neighbor_weight = float(grasp.get('wrist_match_neighbor_weight', 1.0))
+        position_scale = float(grasp.get('wrist_match_position_scale_m', 0.060))
+        neighbor_distance_scale = float(
+            grasp.get('wrist_match_neighbor_distance_scale_m', 0.040))
+        neighbor_bearing_scale = float(
+            grasp.get('wrist_match_neighbor_bearing_scale_rad', math.pi / 6.0))
+        settings = (position_weight, neighbor_weight, position_scale,
+                    neighbor_distance_scale, neighbor_bearing_scale)
+        if (not all(math.isfinite(value) for value in settings) or
+                position_weight < 0.0 or neighbor_weight < 0.0 or
+                position_scale <= 0.0 or neighbor_distance_scale <= 0.0 or
+                neighbor_bearing_scale <= 0.0):
+            raise Unavailable('腕部相机目标匹配代价配置无效')
 
         def xy(geometry):
-            value = np.asarray(geometry['xyz'][:2], dtype=float)
+            value = np.asarray(geometry.get('xyz', [])[:2], dtype=float)
             if value.shape != (2,) or not np.isfinite(value).all():
-                raise Unavailable('相机候选的XY坐标无效，不能进行身份匹配')
+                raise Unavailable('相机候选的XY坐标无效，不能进行目标匹配')
             return value
 
         def conservative_geometry(candidate):
             options = candidate.get('size_fits') or [candidate['geometry']]
             geometry = copy.deepcopy(candidate['geometry'])
-            size_name = refined_result.get('requested_size', geometry.get('size', 'large'))
+            size_name = refined_result.get(
+                'requested_size', geometry.get('size', 'large'))
             geometry['size'] = size_name
             geometry['height_m'] = float(
                 self.crucible_config['sizes'][size_name]['height_m'])
             geometry['radius_m'] = max(float(option['radius_m']) for option in options)
             geometry['measured_height_m'] = max(
                 float(option['measured_height_m']) for option in options)
+            geometry['source_camera'] = 'wrist'
             return geometry
 
-        if refined_result.get('unresolved'):
-            self.add_log(
-                '腕部有未可靠拟合的候选，将其保留为保守障碍物并继续检查目标关联：' +
-                ', '.join(map(str, refined_result['unresolved'])), 'WARN')
-        reliable_local = [item for item in local_candidates
-                          if item.get('localization_status') != 'unresolved']
-        if not reliable_local:
-            raise Unavailable('腕部相机没有可靠识别到目标坩埚')
+        selected_index = next((index for index, item in enumerate(coarse)
+                               if item.get('number') == selected.get('number')), None)
+        if selected_index is None:
+            raise Unavailable('固定相机结果中找不到所选目标，无法进行腕部目标确认')
+        fixed_target_xy = xy(coarse[selected_index]['geometry'])
+        reliable_wrist = [candidate for candidate in wrist_candidates
+                          if candidate.get('localization_status') != 'unresolved']
+        fixed_neighbor_vectors = [
+            xy(item['geometry']) - fixed_target_xy
+            for index, item in enumerate(coarse) if index != selected_index]
 
-        table_plane = np.asarray(refined_result.get('table_plane'), dtype=float)
-        if table_plane.shape != (3,) or not np.isfinite(table_plane).all():
-            raise Unavailable('腕部相机缺少可靠的桌面平面')
-        local = reliable_local
-        fixed_xy = np.asarray([xy(item['geometry']) for item in coarse])
-        wrist_xy = np.asarray([xy(item['geometry']) for item in local])
-        distances = np.linalg.norm(fixed_xy[:, None, :] - wrist_xy[None, :, :], axis=2)
+        def neighbor_layout_cost(wrist_index):
+            wrist_target_xy = xy(reliable_wrist[wrist_index]['geometry'])
+            wrist_neighbor_vectors = [
+                xy(candidate['geometry']) - wrist_target_xy
+                for index, candidate in enumerate(reliable_wrist)
+                if index != wrist_index]
+            if not fixed_neighbor_vectors or not wrist_neighbor_vectors:
+                return 0.0
+            pair_costs = []
+            for wrist_vector in wrist_neighbor_vectors:
+                wrist_distance = float(np.linalg.norm(wrist_vector))
+                wrist_bearing = math.atan2(wrist_vector[1], wrist_vector[0])
+                options = []
+                for fixed_vector in fixed_neighbor_vectors:
+                    fixed_distance = float(np.linalg.norm(fixed_vector))
+                    fixed_bearing = math.atan2(fixed_vector[1], fixed_vector[0])
+                    bearing_delta = abs(math.atan2(
+                        math.sin(fixed_bearing - wrist_bearing),
+                        math.cos(fixed_bearing - wrist_bearing)))
+                    options.append(
+                        abs(fixed_distance - wrist_distance) / neighbor_distance_scale +
+                        bearing_delta / neighbor_bearing_scale)
+                pair_costs.append(min(options))
+            return float(np.mean(pair_costs))
 
-        def nearest_and_margin(values):
-            order = np.argsort(values)
-            nearest_index = int(order[0])
-            nearest_distance = float(values[nearest_index])
-            margin = (float(values[order[1]] - nearest_distance)
-                      if len(order) > 1 else math.inf)
-            return nearest_index, nearest_distance, margin
+        target_match = None
+        if reliable_wrist:
+            target_scores = []
+            for index, candidate in enumerate(reliable_wrist):
+                position_cost = float(np.linalg.norm(
+                    fixed_target_xy - xy(candidate['geometry']))) / position_scale
+                neighbor_cost = neighbor_layout_cost(index)
+                total_cost = (position_weight * position_cost +
+                              neighbor_weight * neighbor_cost)
+                target_scores.append((total_cost, index, position_cost, neighbor_cost))
+            target_scores.sort(key=lambda item: (item[0], item[1]))
+            total_cost, wrist_index, position_cost, neighbor_cost = target_scores[0]
+            target_match = {
+                'candidate': reliable_wrist[wrist_index],
+                'distance_m': float(np.linalg.norm(
+                    fixed_target_xy - xy(reliable_wrist[wrist_index]['geometry']))),
+                'position_cost': position_cost,
+                'neighbor_cost': neighbor_cost,
+                'total_cost': total_cost,
+                'best_to_second_cost_margin': (
+                    target_scores[1][0] - total_cost if len(target_scores) > 1 else None),
+            }
 
-        used_local = set()
-        updates = []
+        associated_targets = copy.deepcopy(coarse)
         localization = []
-        for i, item in enumerate(coarse):
-            j, match_distance, fixed_margin = nearest_and_margin(distances[i])
-            reverse_i, reverse_distance, wrist_margin = nearest_and_margin(distances[:, j])
-            is_target = item['number'] == selected['number']
-            mutual_nearest = reverse_i == i
-            within_distance = match_distance <= max_match + 1e-9
-            unique_fixed = fixed_margin >= ambiguity
-            unique_wrist = wrist_margin >= ambiguity
-            if not (mutual_nearest and within_distance and unique_fixed and unique_wrist):
-                if is_target:
-                    raise Unavailable(
-                        f'腕部无法唯一关联所选坩埚：距离 {match_distance * 1000:.1f} mm'
-                        f'（上限 {max_match * 1000:.0f} mm），固定到腕部余量 '
-                        f'{fixed_margin * 1000:.1f} mm，腕部到固定余量 '
-                        f'{wrist_margin * 1000:.1f} mm，双向最近={mutual_nearest}')
-                localization.append({
-                    'number': int(item['number']), 'fixed_id': int(item['number']),
-                    'wrist_id': int(local[j].get('detection_number', local[j]['number'])),
-                    'coarse_xyz': item['geometry']['xyz'], 'refined_xyz': None,
-                    'delta_xyz_mm': None, 'distance_mm': match_distance * 1000.0,
-                    'match_distance_mm': match_distance * 1000.0,
-                    'fixed_uniqueness_margin_mm': (
-                        None if math.isinf(fixed_margin) else fixed_margin * 1000.0),
-                    'wrist_uniqueness_margin_mm': (
-                        None if math.isinf(wrist_margin) else wrist_margin * 1000.0),
-                    'bidirectional_unique': mutual_nearest,
-                    'status': '邻锅未能唯一匹配，固定相机障碍物继续保留',
-                })
-                continue
-            fit = conservative_geometry(local[j])
-            if is_target:
-                requested_size = selected.get('requested_size', item['geometry']['size'])
-                if requested_size not in self.crucible_config['sizes']:
-                    raise Unavailable('所选目标的坩埚型号无效，不能更新抓取尺寸')
-                requested_fit = next((option for option in
-                                      local[j].get('size_fits', [])
-                                      if option.get('size') == requested_size), None)
-                if requested_fit is not None:
-                    fit = copy.deepcopy(requested_fit)
-                fit['size'] = requested_size
-                fit['height_m'] = float(
-                    self.crucible_config['sizes'][requested_size]['height_m'])
-                fit['xyz'] = list(fit['xyz'])
-                fit['xyz'][2] = float(fit['table_z']) + fit['height_m'] * 0.5
-            used_local.add(j)
-            fixed_table_z = float(item['geometry']['table_z'])
-            wrist_table_z = float(xy(item['geometry']) @ table_plane[:2] + table_plane[2])
+        extra_obstacles = []
+        selected_global = associated_targets[selected_index]
+        if target_match is None:
+            selected_global['localization_source'] = 'fixed_fallback'
+            selected_global['localization_status'] = 'fallback_fixed'
+            scan_result['target_match_status'] = 'fallback_fixed'
+            scan_result['target_match_reason'] = (
+                '腕部没有有效目标候选，固定相机目标仅保留为诊断参考，不能确认身份')
+            localization.append({
+                'number': int(selected['number']),
+                'fixed_id': int(selected['number']),
+                'wrist_id': None,
+                'coarse_xyz': selected_global['geometry']['xyz'],
+                'refined_xyz': None,
+                'status': 'fallback_fixed',
+                'fallback_reason': scan_result['target_match_reason'],
+            })
+            target_wrist_id = None
+        else:
+            candidate = target_match['candidate']
+            fit = conservative_geometry(candidate)
+            requested_size = selected.get(
+                'requested_size', selected_global['geometry']['size'])
+            if requested_size not in self.crucible_config['sizes']:
+                raise Unavailable('所选目标的坩埚型号无效，不能更新抓取尺寸')
+            requested_fit = next((option for option in candidate.get('size_fits', [])
+                                  if option.get('size') == requested_size), None)
+            if requested_fit is not None:
+                fit = copy.deepcopy(requested_fit)
+                fit['source_camera'] = 'wrist'
+            fit['size'] = requested_size
+            fit['height_m'] = float(
+                self.crucible_config['sizes'][requested_size]['height_m'])
+            fit['xyz'] = list(fit['xyz'])
+            fit['xyz'][2] = float(fit['table_z']) + fit['height_m'] * 0.5
+            old_xyz = np.asarray(selected_global['geometry']['xyz'], dtype=float)
+            new_xyz = np.asarray(fit['xyz'], dtype=float)
+            target_wrist_id = int(candidate.get(
+                'detection_number', candidate['number']))
+            fit['fixed_table_plane_quality'] = selected_global['geometry'].get(
+                'table_plane_quality', {})
+            fit['source_candidate_id'] = target_wrist_id
+            selected_global['geometry'] = fit
+            selected_global['localization_source'] = 'wrist_rgbd'
+            selected_global['localization_status'] = 'reliable'
+            selected_global['label'] = (
+                '小坩埚' if requested_size == 'small' else '大坩埚')
+            corrected_point = {
+                **selected_global['point'], 'xyz': new_xyz.tolist()}
+            selected_global.update(
+                point=corrected_point, coordinates={'rs': corrected_point})
+            fixed_table_z = float(coarse[selected_index]['geometry']['table_z'])
+            wrist_table_z = float(fit['table_z'])
             table_reference_z = float(self.workcell_config.get(
                 'table_reference_z_m', -0.030))
             match_info = {
-                'fixed_id': int(item['number']),
-                'wrist_id': int(local[j].get('detection_number', local[j]['number'])),
-                'match_distance_mm': match_distance * 1000.0,
-                'fixed_uniqueness_margin_mm': (
-                    None if math.isinf(fixed_margin) else fixed_margin * 1000.0),
-                'wrist_uniqueness_margin_mm': (
-                    None if math.isinf(wrist_margin) else wrist_margin * 1000.0),
-                'bidirectional_unique': mutual_nearest,
+                'fixed_id': int(selected['number']),
+                'wrist_id': target_wrist_id,
+                'match_distance_mm': target_match['distance_m'] * 1000.0,
+                'position_cost': target_match['position_cost'],
+                'neighbor_cost': target_match['neighbor_cost'],
+                'total_cost': target_match['total_cost'],
+                'best_to_second_cost_margin': target_match[
+                    'best_to_second_cost_margin'],
                 'fixed_table_z_mm': fixed_table_z * 1000.0,
                 'wrist_table_z_mm': wrist_table_z * 1000.0,
                 'fixed_table_reference_delta_mm': (
@@ -2490,113 +2569,57 @@ class Console(Node):
                 'wrist_table_reference_delta_mm': (
                     wrist_table_z - table_reference_z) * 1000.0,
             }
-            updates.append((item, fit, match_info))
-            if item.get('localization_status') == 'unresolved':
-                item['fixed_localization_status'] = 'unresolved'
-                item['localization_status'] = 'reliable'
-                item['localization_source'] = 'wrist_rgbd'
-                item['label'] = (
-                    '小坩埚' if fit['size'] == 'small' else '大坩埚')
-            self.add_log(
-                f'身份匹配固定全局ID #{item["number"]} ↔ 腕部检测ID '
-                f'#{match_info["wrist_id"]}：XY {match_distance * 1000:.1f} mm，'
-                f'余量固定/腕部 '
-                f'{"无次近候选" if math.isinf(fixed_margin) else f"{fixed_margin * 1000:.1f} mm"}/'
-                f'{"无次近候选" if math.isinf(wrist_margin) else f"{wrist_margin * 1000:.1f} mm"}，'
-                f'双向最近通过；桌面基准偏差固定/腕部 '
-                f'{match_info["fixed_table_reference_delta_mm"]:+.1f}/'
-                f'{match_info["wrist_table_reference_delta_mm"]:+.1f} mm')
-
-        extra_obstacles = []
-        for j, candidate in enumerate(local):
-            if j in used_local:
-                continue
-            nearest_fixed_distance = float(np.min(distances[:, j]))
-            if nearest_fixed_distance <= max_match + 1e-9:
-                localization.append({
-                    'number': None, 'coarse_xyz': None,
-                    'refined_xyz': candidate['geometry']['xyz'],
-                    'delta_xyz_mm': None, 'distance_mm': nearest_fixed_distance * 1000.0,
-                    'camera': 'wrist',
-                    'wrist_id': int(candidate.get('detection_number', candidate['number'])),
-                    'status': '腕部候选未能唯一匹配，固定相机邻锅继续保留',
-                })
-                self.add_log(
-                    f'腕部候选 #{candidate.get("detection_number", candidate["number"])} '
-                    f'距固定候选最近 {nearest_fixed_distance * 1000:.1f} mm，'
-                    '身份未能唯一确认，保留固定障碍模型且不重复添加')
-                continue
-            obstacle = conservative_geometry(candidate)
-            obstacle['wrist_detection_id'] = int(
-                candidate.get('detection_number', candidate['number']))
-            obstacle['wrist_frame_id'] = refined_result.get('id')
-            extra_obstacles.append(obstacle)
+            scan_result['target_match_status'] = 'wrist_selected'
+            scan_result['target_match_cost'] = match_info
             localization.append({
-                'number': None, 'coarse_xyz': None,
-                'refined_xyz': extra_obstacles[-1]['xyz'],
-                'delta_xyz_mm': None, 'distance_mm': None, 'camera': 'wrist',
-                'wrist_id': obstacle['wrist_detection_id'],
-                'status': '腕部相机新增邻锅',
-            })
-        for candidate in refined_result.get('targets', []):
-            if candidate.get('localization_status') != 'unresolved':
-                continue
-            obstacle = copy.deepcopy(candidate['geometry'])
-            obstacle['wrist_detection_id'] = int(
-                candidate.get('detection_number', candidate['number']))
-            obstacle['wrist_frame_id'] = refined_result.get('id')
-            nearest_fixed_distance = float(np.min(np.linalg.norm(
-                fixed_xy - xy(obstacle), axis=1)))
-            if nearest_fixed_distance <= max_match + 1e-9:
-                localization.append({
-                    'number': None, 'coarse_xyz': None,
-                    'refined_xyz': obstacle['xyz'], 'delta_xyz_mm': None,
-                    'distance_mm': nearest_fixed_distance * 1000.0,
-                    'camera': 'wrist', 'wrist_id': obstacle['wrist_detection_id'],
-                    'status': '腕部未定位候选可能对应固定邻锅，不重复添加',
-                })
-                continue
-            extra_obstacles.append(obstacle)
-            localization.append({
-                'number': None, 'coarse_xyz': None,
-                'refined_xyz': obstacle['xyz'],
-                'delta_xyz_mm': None, 'distance_mm': None, 'camera': 'wrist',
-                'wrist_id': obstacle['wrist_detection_id'],
-                'status': '腕部未定位候选，按大坩埚保守保留为障碍物',
-            })
-
-        for item, fit, match_info in updates:
-            coarse_geometry = item['geometry']
-            old_xyz = np.asarray(coarse_geometry['xyz'], dtype=float)
-            new_xyz = np.asarray(fit['xyz'], dtype=float)
-            neighbors = sorted(
-                (other for other in coarse if other['number'] != item['number']),
-                key=lambda other: float(np.linalg.norm(
-                    xy(other['geometry']) - xy(coarse_geometry))))
-            nearest_neighbors = [{
-                'number': other['number'],
-                'relative_xy_mm': ((xy(other['geometry']) - xy(coarse_geometry)) *
-                                   1000.0).tolist(),
-                'distance_mm': float(np.linalg.norm(
-                    xy(other['geometry']) - xy(coarse_geometry)) * 1000.0),
-            } for other in neighbors[:4]]
-            fit['fixed_table_plane_quality'] = coarse_geometry.get(
-                'table_plane_quality', {})
-            fit['source_camera'] = 'wrist'
-            fit['source_candidate_id'] = match_info.get('wrist_id')
-            item['geometry'] = fit
-            corrected_point = {**item['point'], 'xyz': new_xyz.tolist()}
-            item.update(point=corrected_point, coordinates={'rs': corrected_point})
-            localization.append({
-                'number': item['number'], 'coarse_xyz': old_xyz.tolist(),
+                'number': int(selected['number']),
+                'coarse_xyz': old_xyz.tolist(),
                 'refined_xyz': new_xyz.tolist(),
                 'delta_xyz_mm': ((new_xyz - old_xyz) * 1000.0).tolist(),
                 'distance_mm': float(np.linalg.norm(new_xyz - old_xyz) * 1000.0),
                 **match_info,
-                'neighbor_count': len(neighbors),
-                'nearest_neighbors': nearest_neighbors,
                 'camera': 'wrist',
             })
+            self.add_log(
+                f'目标身份确认 固定全局ID #{selected["number"]} ↔ 腕部检测ID '
+                f'#{target_wrist_id}：XY {target_match["distance_m"] * 1000.0:.1f} mm，'
+                f'综合代价 {target_match["total_cost"]:.3f}')
+
+        # Every other valid wrist detection becomes a scene obstacle directly.
+        # Neighbor detections are not assigned fixed-camera identities.
+        for candidate in wrist_candidates:
+            detection_id = int(candidate.get(
+                'detection_number', candidate['number']))
+            if target_match is not None and detection_id == target_wrist_id:
+                continue
+            geometry = candidate.get('geometry') or {}
+            try:
+                xyz = np.asarray(geometry.get('xyz', []), dtype=float)
+                if xyz.shape != (3,) or not np.isfinite(xyz).all():
+                    raise ValueError('腕部候选缺少有效XYZ')
+                obstacle = conservative_geometry(candidate)
+                obstacle['wrist_detection_id'] = detection_id
+                obstacle['wrist_frame_id'] = refined_result.get('id')
+                obstacle['source_camera'] = 'wrist'
+                extra_obstacles.append(obstacle)
+                localization.append({
+                    'number': None,
+                    'coarse_xyz': None,
+                    'refined_xyz': obstacle['xyz'],
+                    'delta_xyz_mm': None,
+                    'distance_mm': None,
+                    'camera': 'wrist',
+                    'wrist_id': detection_id,
+                    'status': ('腕部未精确拟合邻锅，按保守几何加入场景'
+                               if candidate.get('localization_status') == 'unresolved'
+                               else '腕部邻锅直接加入场景，无跨相机身份关联'),
+                })
+            except (KeyError, TypeError, ValueError) as exc:
+                self.add_log(
+                    f'腕部邻锅候选 #{detection_id} 缺少可用碰撞位置，未能加入场景：{exc}',
+                    'WARN')
+
+        scan_result['targets'] = associated_targets
         scan_result['refined_obstacles'] = extra_obstacles
         scan_result['localization'] = localization
         return scan_result
@@ -2664,6 +2687,26 @@ class Console(Node):
                          if item.get('number') == target_number), None)
         if selected is None:
             raise ValueError('所选坩埚序号不在当前识别结果中')
+        grasp = self.crucible_config['grasp']
+        configured_angles = [float(angle) for angle in
+                             grasp['opening_axis_absolute_angles_deg']]
+        requested_angle = body.get('grasp_angle_deg')
+        if requested_angle is None:
+            angles_to_evaluate = configured_angles
+            angle_selection = 'auto'
+        else:
+            if (type(requested_angle) not in (int, float) or
+                    not math.isfinite(float(requested_angle))):
+                raise ValueError('抓取方向必须是配置中的有限角度或自动优选')
+            requested_angle = float(requested_angle)
+            configured_angle = next((angle for angle in configured_angles
+                                     if math.isclose(angle, requested_angle,
+                                                     rel_tol=0.0, abs_tol=1e-6)), None)
+            if configured_angle is None:
+                raise ValueError('所选抓取方向不在当前配置角度列表中')
+            requested_angle = configured_angle
+            angles_to_evaluate = [configured_angle]
+            angle_selection = 'fixed'
         if not self.pickplace_lock.acquire(blocking=False):
             raise Unavailable('另一个抓放任务正在执行')
         try:
@@ -2695,6 +2738,10 @@ class Console(Node):
                         }
                     refined = self._run_dual_crucible_localization(
                         scan[1], target_number, requested_size=requested_size)
+                    if refined.get('target_match_status') != 'wrist_selected':
+                        raise Unavailable(
+                            refined.get('target_match_reason',
+                                        '腕部相机未能确认指定目标，停止抓取'))
                     scan = (scan[0], refined)
                     detections = refined['targets']
                     selected = next((item for item in detections
@@ -2706,7 +2753,6 @@ class Console(Node):
                 if body.get('crucible_size') != size_name:
                     raise ValueError('所选坩埚型号与点云测量不符，请核对')
                 size = sizes[size_name]
-                grasp = self.crucible_config['grasp']
                 gripper = grasp['gripper']
                 object_xyz = np.asarray(geometry['xyz'], dtype=float)
                 placement = (np.asarray(body['placement_xyz'], dtype=float)
@@ -2722,10 +2768,15 @@ class Console(Node):
                 diameter = float(size['diameter_m'])
                 margin = float(grasp['scene_obstacle_margin_m'])
                 obstacles = []
-                for item in detections:
-                    if item['number'] == target_number:
-                        continue
-                    neighbor = item['geometry']
+                if self.crucible_vision_mode == 'dual':
+                    scene_neighbors = [
+                        (None, neighbor)
+                        for neighbor in scan[1].get('refined_obstacles', [])]
+                else:
+                    scene_neighbors = [
+                        (item, item['geometry']) for item in detections
+                        if item['number'] != target_number]
+                for item, neighbor in scene_neighbors:
                     nominal_radius = float(sizes[neighbor['size']]['diameter_m']) * 0.5
                     fitted_radius = float(neighbor['radius_m'])
                     nominal_height = float(neighbor['height_m'])
@@ -2740,46 +2791,20 @@ class Console(Node):
                         'xyz': center,
                         'height_m': top,
                         'radius_m': max(nominal_radius, fitted_radius),
-                        'number': item['number'],
+                        'number': item['number'] if item else None,
                         'collision_id': f'crucible_obstacle_{len(obstacles)}',
                         'source_candidate_id': neighbor.get(
-                            'source_candidate_id', item['number']),
-                        'fixed_global_id': item['number'],
-                        'source_camera': neighbor.get('source_camera', 'fixed'),
+                            'source_candidate_id',
+                            item['number'] if item else neighbor.get('wrist_detection_id')),
+                        'fixed_global_id': item['number'] if item else None,
+                        'source_camera': ('wrist' if item is None else
+                                          neighbor.get('source_camera', 'fixed')),
                         'center_xyz_m': center,
                         'coordinate_frame': 'fr3_link0',
                         'nominal_radius_m': nominal_radius,
                         'fitted_radius_m': fitted_radius,
                         'uncertainty_radius_m': 0.0,
                         'source_uncertainty_radius_m': uncertainty_radius,
-                        'radius_source': ('fitted' if fitted_radius > nominal_radius
-                                          else 'nominal'),
-                        'height_source': ('measured' if measured_height > nominal_height
-                                          else 'nominal'),
-                        'table_z_m': float(neighbor['table_z']),
-                    })
-                for neighbor in scan[1].get('refined_obstacles', []):
-                    nominal_radius = float(sizes[neighbor['size']]['diameter_m']) * 0.5
-                    fitted_radius = float(neighbor['radius_m'])
-                    nominal_height = float(neighbor['height_m'])
-                    measured_height = float(neighbor['measured_height_m'])
-                    top = max(nominal_height, measured_height)
-                    center = [*neighbor['xyz'][:2], neighbor['table_z'] + top * 0.5]
-                    obstacles.append({
-                        'xyz': center,
-                        'height_m': top,
-                        'radius_m': max(nominal_radius, fitted_radius),
-                        'number': None,
-                        'collision_id': f'crucible_obstacle_{len(obstacles)}',
-                        'source_candidate_id': neighbor.get('wrist_detection_id'),
-                        'fixed_global_id': None,
-                        'source_camera': 'wrist',
-                        'center_xyz_m': center,
-                        'coordinate_frame': 'fr3_link0',
-                        'nominal_radius_m': nominal_radius,
-                        'fitted_radius_m': fitted_radius,
-                        'uncertainty_radius_m': 0.0,
-                        'source_uncertainty_radius_m': 0.0,
                         'radius_source': ('fitted' if fitted_radius > nominal_radius
                                           else 'nominal'),
                         'height_source': ('measured' if measured_height > nominal_height
@@ -2796,13 +2821,17 @@ class Console(Node):
                     'require_object_contact_feedback': bool(
                         gripper['require_contact_feedback']),
                     'opening_axis_absolute_angles_deg': ','.join(
-                        str(value) for value in
-                        grasp['opening_axis_absolute_angles_deg']),
+                        str(value) for value in angles_to_evaluate),
+                    'grasp_angle_selection': angle_selection,
+                    'requested_grasp_angle_deg': (
+                        requested_angle if requested_angle is not None else 0.0),
                     'scene_obstacles_json': json.dumps(obstacles),
                     'scene_obstacle_margin_m': margin,
                     'full_cartesian_grasp_evaluation': True,
                     'gripper_collision_boxes_json': json.dumps(
                         grasp['gripper_collision_boxes_tcp']),
+                    'gripper_directional_envelope_boxes_json': json.dumps(
+                        grasp['gripper_directional_envelope_boxes_tcp']),
                     'minimum_grasp_clearance_m': float(
                         grasp['minimum_clearance_m']),
                     'cartesian_path_max_step_m': float(
@@ -2902,7 +2931,8 @@ class Console(Node):
                         self.crucible_localization['state'] = 'grasping'
                 self.add_log(
                     f'坩埚 #{target_number} {"小" if size_name == "small" else "大"}型号任务已启动 · '
-                    f'基座绝对开口角候选 {len(grasp["opening_axis_absolute_angles_deg"])} 个 · '
+                    f'{"固定抓取方向 " + format(requested_angle, ".1f") + "°" if requested_angle is not None else "自动优选抓取方向"} · '
+                    f'基座绝对开口角候选 {len(angles_to_evaluate)} 个 · '
                     f'密集场景障碍物 {len(obstacles)} 个')
                 return {'message': response.message}
             except Exception as exc:

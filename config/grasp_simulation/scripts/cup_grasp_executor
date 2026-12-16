@@ -42,6 +42,7 @@ from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformListener
 
 ARM_JOINT_NAMES = tuple(f'fr3_joint{index}' for index in range(1, 8))
+DIRECTIONAL_SEARCH_LIMIT_M = 0.100
 TASK_COLLISION_OBJECT_IDS = frozenset({
     'plastic_cup', 'chips_package', 'selected_crucible', 'crucible_gripper_proxy',
 })
@@ -78,11 +79,14 @@ class CupGraspExecutor(Node):
         self.declare_parameter(
             'opening_axis_absolute_angles_deg',
             '0,22.5,45,67.5,90,112.5,135')
+        self.declare_parameter('grasp_angle_selection', 'auto')
+        self.declare_parameter('requested_grasp_angle_deg', 0.0)
         self.declare_parameter('scene_obstacles_json', '[]')
         self.declare_parameter('clearance_diagnostics_dir', '')
         self.declare_parameter('full_cartesian_grasp_evaluation', False)
         self.declare_parameter('attach_object_for_planning', True)
         self.declare_parameter('gripper_collision_boxes_json', '[]')
+        self.declare_parameter('gripper_directional_envelope_boxes_json', '[]')
         self.declare_parameter('minimum_grasp_clearance_m', 0.005)
         self.declare_parameter('scene_obstacle_margin_m', 0.0)
         self.declare_parameter('cartesian_path_max_step_m', 0.005)
@@ -123,6 +127,8 @@ class CupGraspExecutor(Node):
         self.grasp_candidate_solutions = []
         self.grasp_candidate_joint_positions = None
         self.grasp_candidate_results = []
+        self.grasp_candidate_clearance_cache = {}
+        self.grasp_candidate_envelope_cache = {}
         self.grasp_candidate_ik_solution = None
         self.grasp_candidate_approach = None
         self.grasp_candidate_approach_max_jump = 0.0
@@ -779,6 +785,9 @@ class CupGraspExecutor(Node):
         self.grasp_candidate_joint_positions = current
         self.grasp_candidates = []
         self.grasp_candidate_solutions = []
+        self.grasp_candidate_results = []
+        self.grasp_candidate_clearance_cache = {}
+        self.grasp_candidate_envelope_cache = {}
         self.grasp_candidate_index = 0
         try:
             absolute_angles = [float(value.strip()) for value in
@@ -840,39 +849,154 @@ class CupGraspExecutor(Node):
             if not successful_candidates:
                 self._stop('所有抓取候选均未通过 IK、碰撞或关节运动量筛选')
                 return
+            conservative_directional = {}
             if self.get_parameter('full_cartesian_grasp_evaluation').value:
+                raw_unobstructed = [
+                    candidate for candidate in successful_candidates
+                    if all(side.get('status') == 'unobstructed'
+                           for side in candidate[13].values())]
+                if len(raw_unobstructed) > 1:
+                    for candidate in raw_unobstructed:
+                        candidate_index = next(
+                            index for index, geometry in enumerate(self.grasp_candidates)
+                            if geometry[0] is candidate[2])
+                        try:
+                            envelope_result = self._candidate_envelope_for_index(
+                                candidate_index)
+                            conservative_directional[candidate_index] = (
+                                envelope_result[3], envelope_result[4],
+                                self._directional_clearance_status(
+                                    envelope_result[5], envelope_result[4]),
+                                envelope_result[6])
+                            envelope_sides = envelope_result[6]
+                            effective_text = ', '.join(
+                                f'{side}={self._format_directional_hit(value)}'
+                                for side, value in envelope_sides.items())
+                            self._write_clearance_diagnostic({
+                                'record_type': 'conservative_directional_summary',
+                                'timestamp': time.strftime('%Y-%m-%dT%H:%M:%S'),
+                                'candidate_index': candidate_index + 1,
+                                'candidate_angle_deg': self._candidate_absolute_opening_angle_degrees_for_index(
+                                    candidate_index),
+                                'actual_model_clearances': candidate[13],
+                                'expanded_model_clearances': envelope_sides,
+                                'expanded_model_min_clearance_m': (
+                                    envelope_result[3]
+                                    if math.isfinite(envelope_result[3]) else None),
+                                'expanded_model_limiting_obstacle_id': envelope_result[4],
+                                'expanded_finger_box_sizes_xyz_m': [
+                                    box['size_m'] for box in json.loads(str(
+                                        self.get_parameter(
+                                            'gripper_directional_envelope_boxes_json').value))],
+                                'search_distance_limit_m': DIRECTIONAL_SEARCH_LIMIT_M,
+                            }, flush=True)
+                            self.get_logger().info(
+                                f'候选 #{candidate_index + 1} · '
+                                '原始模型双侧沿轴均为 null，启用40×30×50 mm保守方向包络 · '
+                                f'左/右 {effective_text}')
+                        except Exception as exc:
+                            conservative_directional[candidate_index] = (
+                                -math.inf, None, 'invalid', {
+                                    'left': {'status': 'invalid', 'clearance_m': None,
+                                             'obstacle_id': None},
+                                    'right': {'status': 'invalid', 'clearance_m': None,
+                                              'obstacle_id': None},
+                                })
+                            self.get_logger().warning(
+                                f'候选 #{candidate_index + 1} 保守方向包络计算失败 · {exc}')
+
+                def directional_score(candidate):
+                    candidate_index = next(
+                        index for index, geometry in enumerate(self.grasp_candidates)
+                        if geometry[0] is candidate[2])
+                    if candidate_index in conservative_directional:
+                        return conservative_directional[candidate_index][0]
+                    return candidate[10]
+
                 (score, clearance, grasp, pregrasp, lift, solution, approach,
-                 lift_path, clearances, limiting_obstacles) = min(
-                    successful_candidates, key=lambda candidate: (-candidate[1], candidate[0]))
+                 lift_path, clearances, limiting_obstacles,
+                 directional_clearance, directional_obstacle, directional_status,
+                 directional_sides) = min(
+                    successful_candidates,
+                    key=lambda candidate: (
+                        -directional_score(candidate), -candidate[1], candidate[0]))
+                selected_candidate_index = next(
+                    index for index, geometry in enumerate(self.grasp_candidates)
+                    if geometry[0] is grasp)
+                selected_directional_model = 'actual_finger_boxes'
+                if selected_candidate_index in conservative_directional:
+                    (directional_clearance, directional_obstacle,
+                     directional_status, directional_sides) = (
+                        conservative_directional[selected_candidate_index])
+                    selected_directional_model = 'expanded_directional_envelope'
             else:
                 score, grasp, pregrasp, lift = min(
                     successful_candidates, key=lambda candidate: candidate[0])
                 clearance, solution, approach, lift_path = math.inf, None, None, None
+                directional_clearance = math.inf
+                directional_obstacle = None
+                directional_status = None
+                directional_sides = {'left': None, 'right': None}
+                selected_candidate_index = None
+                selected_directional_model = 'not_evaluated'
             self.poses['grasp'] = grasp
             self.poses['pregrasp'] = pregrasp
             self.poses['lift'] = lift
             self.selected_grasp_joint_positions = solution
             self.validated_cartesian_paths = (
                 {'grasp': approach, 'lift': lift_path} if approach is not None else {})
-            selected_index = next((index for index, candidate in
-                                   enumerate(self.grasp_candidates)
-                                   if candidate[0] is grasp), None)
+            selected_index = (selected_candidate_index if selected_candidate_index is not None
+                              else next((index for index, candidate in
+                                         enumerate(self.grasp_candidates)
+                                         if candidate[0] is grasp), None))
             configured_angles = [float(value.strip()) for value in str(
                 self.get_parameter('opening_axis_absolute_angles_deg').value).split(',')
                                  if value.strip()]
             selected_angle = (configured_angles[selected_index]
                               if selected_index is not None and
                               selected_index < len(configured_angles) else None)
+            selected_result = next(
+                candidate for candidate in successful_candidates
+                if candidate[2] is grasp) if self.get_parameter(
+                    'full_cartesian_grasp_evaluation').value else None
+            raw_directional_sides = selected_result[13] if selected_result else None
             self._write_clearance_diagnostic({
                 'record_type': 'selected_candidate',
                 'timestamp': time.strftime('%Y-%m-%dT%H:%M:%S'),
                 'candidate_index': (selected_index + 1
                                     if selected_index is not None else None),
                 'candidate_angle_deg': selected_angle,
+                'minimum_clearance_method': (
+                    'xy_projected_finger_rectangle_to_circle'),
+                'grasp_angle_selection': str(
+                    self.get_parameter('grasp_angle_selection').value),
+                'requested_grasp_angle_deg': (
+                    float(self.get_parameter('requested_grasp_angle_deg').value)
+                    if self.get_parameter('grasp_angle_selection').value == 'fixed'
+                    else None),
+                'selected_goal_opening_angle_deg': self._opening_axis_absolute_angle_deg([
+                    grasp.pose.orientation.x, grasp.pose.orientation.y,
+                    grasp.pose.orientation.z, grasp.pose.orientation.w])[0],
+                'selected_goal_opening_axis_base': self._opening_axis_absolute_angle_deg([
+                    grasp.pose.orientation.x, grasp.pose.orientation.y,
+                    grasp.pose.orientation.z, grasp.pose.orientation.w])[1],
                 'joint_motion_score': score,
                 'minimum_clearance_m': clearance if math.isfinite(clearance) else None,
+                'directional_clearance_m': (
+                    directional_clearance if math.isfinite(directional_clearance) else None),
+                'directional_limiting_obstacle_id': directional_obstacle,
+                'directional_clearance_status': directional_status,
+                'finger_outward_clearances': directional_sides,
+                'directional_clearance_model': selected_directional_model,
+                'actual_model_finger_outward_clearances': raw_directional_sides,
+                'conservative_directional_clearances': (
+                    conservative_directional.get(selected_index, (None, None, None, None))[3]
+                    if selected_index in conservative_directional else None),
                 'tcp_pose': self._tcp_pose_diagnostic(grasp),
             }, flush=True)
+            side_text = ', '.join(
+                f'{side}={self._format_directional_hit(result)}'
+                for side, result in directional_sides.items())
             if self.place_enabled:
                 for key in ('place', 'place_pregrasp'):
                     (self.poses[key].pose.orientation.x,
@@ -881,21 +1005,51 @@ class CupGraspExecutor(Node):
                      self.poses[key].pose.orientation.w) = (
                          grasp.pose.orientation.x, grasp.pose.orientation.y,
                          grasp.pose.orientation.z, grasp.pose.orientation.w)
-            self.get_logger().info(
-                ('Selected grasp with '
-                 f'{clearance * 1000:.1f} mm minimum neighbor clearance, '
-                 if math.isfinite(clearance) else
-                 'Selected grasp with no neighboring crucibles in the scene, ') +
-                (f'left/right finger clearances '
-                 f'{clearances["left"] * 1000:.1f}/'
-                 f'{clearances["right"] * 1000:.1f} mm, '
-                 f'limiting obstacles {limiting_obstacles["left"]}/'
-                 f'{limiting_obstacles["right"]}, '
-                 if math.isfinite(clearance) else '') +
+            selection_text = (
+                f'Selected grasp with {clearance * 1000:.1f} mm minimum neighbor clearance, '
+                if math.isfinite(clearance) else
+                'Selected grasp with no neighboring crucibles in the scene, ')
+            if math.isfinite(clearance):
+                selection_text += (
+                    f'left/right finger clearances {clearances["left"] * 1000:.1f}/'
+                    f'{clearances["right"] * 1000:.1f} mm, limiting obstacles '
+                    f'{limiting_obstacles["left"]}/{limiting_obstacles["right"]}, ')
+            selection_text += (
+                f'finger outward search (≤{DIRECTIONAL_SEARCH_LIMIT_M * 1000:.0f} mm) '
+                f'{side_text} [{selected_directional_model}], '
                 f'joint-motion score {score:.4f}, gripper opening '
                 f'{float(self.get_parameter("grasp_width").value) * 1000:.1f} mm')
+            self.get_logger().info(selection_text)
             self.phase = 'PREGRASP'
             return
+        if self.get_parameter('full_cartesian_grasp_evaluation').value:
+            try:
+                clearance_data = self._candidate_clearance_for_index(
+                    self.grasp_candidate_index)
+                self._log_candidate_clearance_diagnostics(
+                    clearance_data[2], clearance_data[3], clearance_data[4],
+                    clearance_data[5], clearance_data[6])
+            except Exception as exc:
+                self._write_clearance_diagnostic({
+                    'record_type': 'candidate_directional_evaluation_error',
+                    'timestamp': time.strftime('%Y-%m-%dT%H:%M:%S'),
+                    'candidate_index': self.grasp_candidate_index + 1,
+                    'candidate_angle_deg': self._candidate_absolute_opening_angle_degrees(),
+                    'error': str(exc),
+                    'finger_outward_clearances': {
+                        'left': {'status': 'invalid', 'clearance_m': None,
+                                 'obstacle_id': None},
+                        'right': {'status': 'invalid', 'clearance_m': None,
+                                  'obstacle_id': None},
+                    },
+                }, flush=True)
+                self.get_logger().warning(
+                    f'候选 #{self.grasp_candidate_index + 1} · '
+                    f'开口轴绝对角 {self._candidate_absolute_opening_angle_degrees():.1f}° · '
+                    f'左指沿轴净距 invalid，右指沿轴净距 invalid · {exc}')
+                self.grasp_candidate_index += 1
+                self._evaluate_next_grasp_candidate()
+                return
         _, pregrasp, _ = self.grasp_candidates[self.grasp_candidate_index]
         target = self._tcp_target_as_flange(pregrasp)
         request = GetPositionIK.Request()
@@ -934,9 +1088,21 @@ class CupGraspExecutor(Node):
                     grasp, pregrasp, lift = self.grasp_candidates[self.grasp_candidate_index]
                     self.grasp_candidate_solutions.append((score, grasp, pregrasp, lift))
             else:
+                clearance_data = self.grasp_candidate_clearance_cache.get(
+                    self.grasp_candidate_index)
+                directional_sides = (
+                    clearance_data[6] if clearance_data is not None else {
+                        'left': {'status': 'not_evaluated'},
+                        'right': {'status': 'not_evaluated'},
+                    })
+                directional_text = ', '.join(
+                    f'{side}={self._format_directional_hit(result)}'
+                    for side, result in directional_sides.items())
                 self.get_logger().info(
-                    f'Rejected grasp candidate {self.grasp_candidate_index + 1}: '
-                    f'IK/collision code {result.error_code.val}')
+                    f'拒绝抓取候选 #{self.grasp_candidate_index + 1} · '
+                    f'开口轴绝对角 {self._candidate_absolute_opening_angle_degrees():.1f}° · '
+                    f'左/右手指沿轴净距 {directional_text} · '
+                    f'IK/碰撞代码 {result.error_code.val}')
         except Exception as exc:
             self._stop(f'抓取候选 IK/碰撞筛选失败：{exc}')
             return
@@ -1131,9 +1297,11 @@ class CupGraspExecutor(Node):
                 try:
                     grasp, pregrasp, lift = self.grasp_candidates[
                         self.grasp_candidate_index]
-                    clearances, limiting, phase_clearances = self._candidate_minimum_clearance(
-                        pregrasp, grasp, lift)
-                    self._log_candidate_clearance_diagnostics(phase_clearances)
+                    (clearances, limiting, phase_clearances,
+                     directional_clearance, directional_limiting,
+                     phase_directional, directional_sides) = (
+                        self._candidate_clearance_for_index(
+                            self.grasp_candidate_index))
                     nearest = min(clearances, key=clearances.get)
                     geometry_detail = (
                         f'；几何净距最小部位 {nearest}，'
@@ -1169,10 +1337,11 @@ class CupGraspExecutor(Node):
                     'lift', end_positions, grasp_pose, carrying=True)
                 return
             grasp, pregrasp, lift = self.grasp_candidates[self.grasp_candidate_index]
-            clearances, limiting_obstacles, phase_clearances = (
-                self._candidate_minimum_clearance(pregrasp, grasp, lift))
+            (clearances, limiting_obstacles, phase_clearances,
+             directional_clearance, directional_limiting,
+             phase_directional, directional_sides) = (
+                self._candidate_clearance_for_index(self.grasp_candidate_index))
             clearance = min(clearances.values())
-            self._log_candidate_clearance_diagnostics(phase_clearances)
             minimum = float(self.get_parameter('minimum_grasp_clearance_m').value)
             if clearance < minimum:
                 limiting_side = min(clearances, key=clearances.get)
@@ -1183,45 +1352,73 @@ class CupGraspExecutor(Node):
                     f'低于要求的 {minimum * 1000:.1f} mm '
                     f'· 最近障碍 {obstacle} · 几何重叠深度 {penetration:.1f} mm '
                     f'(左指 {clearances["left"] * 1000:.1f} mm，'
-                    f'右指 {clearances["right"] * 1000:.1f} mm，'
-                    f'掌部 {clearances["palm"] * 1000:.1f} mm，'
-                    f'携带物 {clearances["carried_object"] * 1000:.1f} mm)')
+                    f'右指 {clearances["right"] * 1000:.1f} mm)')
+            if directional_clearance < minimum:
+                raise RuntimeError(
+                    f'两指沿开口轴的最小净距 {directional_clearance * 1000:.1f} mm，'
+                    f'低于要求的 {minimum * 1000:.1f} mm · 障碍 {directional_limiting}')
             current = self.grasp_candidate_joint_positions
             score = sum((self.grasp_candidate_ik_solution[name] - current[name]) ** 2
                         for name in ARM_JOINT_NAMES)
             score += self._trajectory_motion_score(
                 self.grasp_candidate_approach, self.grasp_candidate_ik_solution)
             score += self._trajectory_motion_score(trajectory, start_positions)
+            directional_status = self._directional_clearance_status(
+                phase_directional, directional_limiting)
             self._write_clearance_diagnostic({
                 'record_type': 'candidate_motion_score',
                 'timestamp': time.strftime('%Y-%m-%dT%H:%M:%S'),
                 'candidate_index': self.grasp_candidate_index + 1,
                 'candidate_angle_deg': self._candidate_absolute_opening_angle_degrees(),
+                'minimum_clearance_method': (
+                    'xy_projected_finger_rectangle_to_circle'),
                 'joint_motion_score': score,
-                'minimum_clearance_m': clearance,
+                'minimum_clearance_m': clearance if math.isfinite(clearance) else None,
+                'directional_clearance_m': (
+                    directional_clearance if math.isfinite(directional_clearance) else None),
+                'directional_limiting_obstacle_id': directional_limiting,
+                'directional_clearance_status': directional_status,
+                'finger_outward_clearances': directional_sides,
             })
             self.grasp_candidate_results.append((
                 score, clearance, grasp, pregrasp, lift,
                 dict(self.grasp_candidate_ik_solution),
                 copy.deepcopy(self.grasp_candidate_approach), trajectory,
-                clearances, limiting_obstacles))
+                clearances, limiting_obstacles, directional_clearance,
+                directional_limiting, directional_status, directional_sides))
+            directional_text = ', '.join(
+                f'{side}={self._format_directional_hit(result)}'
+                for side, result in directional_sides.items())
             self.get_logger().info(
                 f'候选 #{self.grasp_candidate_index + 1} · '
                 f'fr3_link0 开口轴绝对角 '
-                f'{self._candidate_absolute_opening_angle_degrees():.1f}° 通过 · 邻锅最小净距 '
+                f'{self._candidate_absolute_opening_angle_degrees():.1f}° 通过 · '
+                f'左右指 XY 投影最小净距 '
                 f'{clearance * 1000:.1f} mm · 左指 {clearances["left"] * 1000:.1f} mm '
                 f'· 右指 {clearances["right"] * 1000:.1f} mm '
-                f'· 掌部 {clearances["palm"] * 1000:.1f} mm '
+                f'· 手指向外延伸净距（≤{DIRECTIONAL_SEARCH_LIMIT_M * 1000:.0f} mm）'
+                f' {directional_text} '
                 f'· 最近障碍 {limiting_obstacles["left"]}/'
                 f'{limiting_obstacles["right"]} '
                 f'· 关节运动评分 {score:.4f} '
                 f'· 最大单步关节变化 '
                 f'{max(maximum_jump, self.grasp_candidate_approach_max_jump):.3f} rad')
         except Exception as exc:
+            clearance_data = self.grasp_candidate_clearance_cache.get(
+                self.grasp_candidate_index)
+            directional_sides = (
+                clearance_data[6] if clearance_data is not None else {
+                    'left': {'status': 'not_evaluated'},
+                    'right': {'status': 'not_evaluated'},
+                })
+            directional_text = ', '.join(
+                f'{side}={self._format_directional_hit(result)}'
+                for side, result in directional_sides.items())
             self.get_logger().warning(
                 f'拒绝坩埚候选 #{self.grasp_candidate_index + 1} '
                 f'(fr3_link0 开口轴绝对角 '
-                f'{self._candidate_absolute_opening_angle_degrees():.1f}°): {exc}')
+                f'{self._candidate_absolute_opening_angle_degrees():.1f}°) · '
+                f'左/右手指沿轴净距 {directional_text} · {exc}')
         self._restore_target_after_candidate()
 
     @staticmethod
@@ -1236,11 +1433,101 @@ class CupGraspExecutor(Node):
         return score
 
     def _candidate_absolute_opening_angle_degrees(self):
+        return self._candidate_absolute_opening_angle_degrees_for_index(
+            self.grasp_candidate_index)
+
+    def _candidate_absolute_opening_angle_degrees_for_index(self, candidate_index):
         values = [float(value.strip()) for value in
                   str(self.get_parameter(
                       'opening_axis_absolute_angles_deg').value).split(',')
                   if value.strip()]
-        return values[self.grasp_candidate_index]
+        return values[candidate_index]
+
+    @classmethod
+    def _opening_axis_absolute_angle_deg(cls, quaternion_xyzw):
+        axis = np.asarray(cls._rotate(quaternion_xyzw, [0.0, 1.0, 0.0]), dtype=float)
+        axis_xy_norm = float(np.linalg.norm(axis[:2]))
+        if not np.isfinite(axis).all() or axis_xy_norm < 1e-9:
+            raise ValueError('夹爪开口轴在基座XY平面上的投影无效')
+        axis /= np.linalg.norm(axis)
+        angle = math.degrees(math.atan2(float(axis[1]), float(axis[0]))) % 180.0
+        return angle, axis.tolist()
+
+    def _record_actual_grasp_orientation(self):
+        goal_quaternion = [
+            self.poses['grasp'].pose.orientation.x,
+            self.poses['grasp'].pose.orientation.y,
+            self.poses['grasp'].pose.orientation.z,
+            self.poses['grasp'].pose.orientation.w,
+        ]
+        goal_angle, goal_axis = self._opening_axis_absolute_angle_deg(goal_quaternion)
+        candidate_index = next((index for index, candidate in
+                                enumerate(self.grasp_candidates)
+                                if candidate[0] is self.poses['grasp']), None)
+        configured_angles = [float(value.strip()) for value in str(
+            self.get_parameter('opening_axis_absolute_angles_deg').value).split(',')
+                             if value.strip()]
+        report = {
+            'record_type': 'actual_grasp_orientation',
+            'timestamp': time.strftime('%Y-%m-%dT%H:%M:%S'),
+            'candidate_index': candidate_index + 1 if candidate_index is not None else None,
+            'calculated_candidate_angle_deg': (
+                configured_angles[candidate_index]
+                if candidate_index is not None and candidate_index < len(configured_angles)
+                else None),
+            'selected_goal_opening_angle_deg': goal_angle,
+            'selected_goal_opening_axis_base': goal_axis,
+            'selected_goal_quaternion_xyzw': goal_quaternion,
+            'grasp_angle_selection': str(
+                self.get_parameter('grasp_angle_selection').value),
+            'requested_grasp_angle_deg': (
+                float(self.get_parameter('requested_grasp_angle_deg').value)
+                if self.get_parameter('grasp_angle_selection').value == 'fixed'
+                else None),
+        }
+        try:
+            left_transform = self.tf_buffer.lookup_transform(
+                'fr3_link0', 'fr3_leftfinger', rclpy.time.Time()).transform
+            right_transform = self.tf_buffer.lookup_transform(
+                'fr3_link0', 'fr3_rightfinger', rclpy.time.Time()).transform
+            left_position = np.array([
+                left_transform.translation.x,
+                left_transform.translation.y,
+                left_transform.translation.z,
+            ])
+            right_position = np.array([
+                right_transform.translation.x,
+                right_transform.translation.y,
+                right_transform.translation.z,
+            ])
+            opening_axis = right_position - left_position
+            axis_xy_norm = float(np.linalg.norm(opening_axis[:2]))
+            if axis_xy_norm < 1e-9:
+                raise ValueError('实测左右指中心连线在基座XY平面上的投影无效')
+            opening_axis /= np.linalg.norm(opening_axis)
+            measured_angle = math.degrees(math.atan2(
+                float(opening_axis[1]), float(opening_axis[0]))) % 180.0
+            angle_error = ((measured_angle - goal_angle + 90.0) % 180.0) - 90.0
+            report.update({
+                'measured_frame': 'fr3_link0',
+                'measured_axis_source': 'fr3_rightfinger_origin - fr3_leftfinger_origin',
+                'measured_left_finger_origin_m': left_position.tolist(),
+                'measured_right_finger_origin_m': right_position.tolist(),
+                'measured_opening_axis_base': opening_axis.tolist(),
+                'measured_opening_angle_deg': measured_angle,
+                'measured_minus_goal_angle_deg': angle_error,
+            })
+            self.get_logger().info(
+                f'抓取姿态核对 · 候选角 {report["calculated_candidate_angle_deg"]} · '
+                f'目标TCP开口轴 {goal_angle:.1f}° · '
+                f'抓取完成后实测 {measured_angle:.1f}° · 差值 {angle_error:+.2f}°')
+        except Exception as exc:
+            report.update({
+                'measured_opening_angle_deg': None,
+                'measurement_error': str(exc),
+            })
+            self.get_logger().warning(f'实际夹爪角度测量失败 · {exc}')
+        self._write_clearance_diagnostic(report, flush=True)
 
     def _restore_target_after_candidate(self):
         request = ApplyPlanningScene.Request()
@@ -1274,6 +1561,11 @@ class CupGraspExecutor(Node):
         return -min(first_high - second_low, second_high - first_low)
 
     def _box_world_bounds(self, tcp_pose, box):
+        corners = self._box_world_corners(tcp_pose, box)
+        footprint = self._convex_hull(corners[:, :2])
+        return footprint, float(corners[:, 2].min()), float(corners[:, 2].max())
+
+    def _box_world_corners(self, tcp_pose, box):
         q = [tcp_pose.pose.orientation.x, tcp_pose.pose.orientation.y,
              tcp_pose.pose.orientation.z, tcp_pose.pose.orientation.w]
         position = tcp_pose.pose.position
@@ -1285,9 +1577,102 @@ class CupGraspExecutor(Node):
             for y in (-half[1], half[1]):
                 for z in (-half[2], half[2]):
                     corners.append(center + self._rotate(q, [x, y, z]))
-        corners = np.asarray(corners)
-        footprint = self._convex_hull(corners[:, :2])
-        return footprint, float(corners[:, 2].min()), float(corners[:, 2].max())
+        return np.asarray(corners)
+
+    @staticmethod
+    def _directional_box_clearance(corners, obstacle, outward_axis, finger_center):
+        diagnostic = {
+            'finger_center_xyz_m': None,
+            'outward_axis': None,
+            'finger_outer_start_xyz_m': None,
+            'search_distance_limit_m': DIRECTIONAL_SEARCH_LIMIT_M,
+            'finger_z_range_m': None,
+            'obstacle_z_range_m': None,
+            'vertical_overlap': None,
+            'included': False,
+            'exclusion_reason': 'invalid_geometry',
+            'directional_clearance_m': None,
+            'directional_clearance_status': 'invalid',
+        }
+        axis = np.array(outward_axis, dtype=float, copy=True)
+        axis_norm = float(np.linalg.norm(axis))
+        finger_center = np.asarray(finger_center, dtype=float)
+        if finger_center.shape == (3,) and np.isfinite(finger_center).all():
+            diagnostic['finger_center_xyz_m'] = finger_center.tolist()
+        try:
+            obstacle_center = np.asarray(obstacle['xyz'], dtype=float)
+            radius = float(obstacle['radius_m'])
+            height = float(obstacle['height_m'])
+        except (KeyError, TypeError, ValueError):
+            return diagnostic
+        if (axis.shape != (2,) or not math.isfinite(axis_norm) or axis_norm < 1e-9 or
+                corners.shape != (8, 3) or not np.isfinite(corners).all() or
+                diagnostic['finger_center_xyz_m'] is None or
+                obstacle_center.shape != (3,) or not np.isfinite(obstacle_center).all() or
+                not math.isfinite(radius) or radius <= 0.0 or
+                not math.isfinite(height) or height <= 0.0):
+            return diagnostic
+        axis /= axis_norm
+        half_height = height * 0.5
+        box_z_min = float(corners[:, 2].min())
+        box_z_max = float(corners[:, 2].max())
+        obstacle_z_min = float(obstacle_center[2]) - half_height
+        obstacle_z_max = float(obstacle_center[2]) + half_height
+        vertical_overlap = not (obstacle_z_max < box_z_min or box_z_max < obstacle_z_min)
+        footprint = CupGraspExecutor._convex_hull(corners[:, :2])
+        contact_distance = None
+        if vertical_overlap:
+            sample_step = 0.002
+            sample_count = int(math.ceil(DIRECTIONAL_SEARCH_LIMIT_M / sample_step))
+            previous_distance = 0.0
+            for sample_index in range(sample_count + 1):
+                distance = min(sample_index * sample_step, DIRECTIONAL_SEARCH_LIMIT_M)
+                translated_polygon = [
+                    (float(point[0] + axis[0] * distance),
+                     float(point[1] + axis[1] * distance))
+                    for point in footprint]
+                center_to_box = CupGraspExecutor._signed_point_polygon_distance(
+                    obstacle_center[:2], translated_polygon)
+                if center_to_box <= radius:
+                    low, high = previous_distance, distance
+                    for _ in range(12):
+                        middle = (low + high) * 0.5
+                        moved_polygon = [
+                            (float(point[0] + axis[0] * middle),
+                             float(point[1] + axis[1] * middle))
+                            for point in footprint]
+                        if (CupGraspExecutor._signed_point_polygon_distance(
+                                obstacle_center[:2], moved_polygon) <= radius):
+                            high = middle
+                        else:
+                            low = middle
+                    contact_distance = high
+                    break
+                previous_distance = distance
+        axis_projection = corners[:, :2] @ axis
+        box_axis_max = float(axis_projection.max())
+        center_axis = float(finger_center[:2] @ axis)
+        outer_start_xy = finger_center[:2] + axis * (box_axis_max - center_axis)
+        if contact_distance is None:
+            exclusion_reason = 'no_collision_within_search_limit'
+            clearance = math.inf
+            status = 'unobstructed'
+        else:
+            exclusion_reason = None
+            clearance = contact_distance
+            status = 'finite'
+        diagnostic.update({
+            'outward_axis': [*axis.tolist(), 0.0],
+            'finger_outer_start_xyz_m': [*outer_start_xy.tolist(), float(finger_center[2])],
+            'finger_z_range_m': [box_z_min, box_z_max],
+            'obstacle_z_range_m': [obstacle_z_min, obstacle_z_max],
+            'vertical_overlap': vertical_overlap,
+            'included': contact_distance is not None,
+            'exclusion_reason': exclusion_reason,
+            'directional_clearance_m': (clearance if math.isfinite(clearance) else None),
+            'directional_clearance_status': status,
+        })
+        return diagnostic
 
     @staticmethod
     def _convex_hull(points):
@@ -1333,7 +1718,42 @@ class CupGraspExecutor(Node):
                 minimum_distance, math.hypot(px - closest_x, py - closest_y))
         return -minimum_distance if inside else minimum_distance
 
-    def _candidate_minimum_clearance(self, pregrasp, grasp, lift):
+    def _candidate_clearance_for_index(self, candidate_index):
+        if candidate_index not in self.grasp_candidate_clearance_cache:
+            grasp, pregrasp, lift = self.grasp_candidates[candidate_index]
+            result = self._candidate_minimum_clearance(
+                pregrasp, grasp, lift, candidate_index=candidate_index)
+            self.grasp_candidate_clearance_cache[candidate_index] = result
+            if any(side['status'] == 'invalid' for side in result[6].values()):
+                raise ValueError('左右手指沿轴碰撞几何存在无效采样，不能评价该方向')
+        return self.grasp_candidate_clearance_cache[candidate_index]
+
+    def _candidate_envelope_for_index(self, candidate_index):
+        if candidate_index not in self.grasp_candidate_envelope_cache:
+            try:
+                envelope_boxes = json.loads(str(self.get_parameter(
+                    'gripper_directional_envelope_boxes_json').value))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f'保守方向包络配置无效：{exc}') from exc
+            if not isinstance(envelope_boxes, list) or not envelope_boxes:
+                raise ValueError('未配置保守方向包络碰撞盒')
+            grasp, pregrasp, lift = self.grasp_candidates[candidate_index]
+            result = self._candidate_minimum_clearance(
+                pregrasp, grasp, lift,
+                directional_boxes_override=envelope_boxes,
+                directional_model='expanded_envelope',
+                candidate_index=candidate_index)
+            if any(side['status'] == 'invalid' for side in result[6].values()):
+                raise ValueError('保守方向包络存在无效采样')
+            self.grasp_candidate_envelope_cache[candidate_index] = result
+        return self.grasp_candidate_envelope_cache[candidate_index]
+
+    def _candidate_minimum_clearance(self, pregrasp, grasp, lift,
+                                     directional_boxes_override=None,
+                                     directional_model='actual_finger_boxes',
+                                     candidate_index=None):
+        candidate_index = (self.grasp_candidate_index if candidate_index is None
+                           else candidate_index)
         try:
             boxes = json.loads(str(
                 self.get_parameter('gripper_collision_boxes_json').value))
@@ -1346,27 +1766,56 @@ class CupGraspExecutor(Node):
         }
         if modeled_sides != {-1.0, 1.0}:
             raise ValueError('夹爪碰撞模型必须分别包含左右两根夹指')
-        clearances = {
-            'left': math.inf,
-            'right': math.inf,
-            'palm': math.inf,
-            'carried_object': math.inf,
+        directional_boxes = (boxes if directional_boxes_override is None
+                             else directional_boxes_override)
+        directional_sides_in_envelope = {
+            math.copysign(1, float(box['center_m'][1]))
+            for box in directional_boxes
+            if abs(float(box['center_m'][1])) > 1e-9
         }
+        if directional_sides_in_envelope != {-1.0, 1.0}:
+            raise ValueError('方向净距包络必须分别包含左右两根夹指')
+        # Candidate clearance uses only the XY projection of each finger box
+        # against each neighboring crucible circle. MoveIt still performs the
+        # full 3D collision check for the planned paths.
+        clearances = {'left': math.inf, 'right': math.inf}
         limiting_obstacles = {key: None for key in clearances}
+        directional_clearances = {'left': math.inf, 'right': math.inf}
+        directional_limiting_obstacles = {'left': None, 'right': None}
         step = float(self.get_parameter('cartesian_path_max_step_m').value)
         phase_data = {
             name: {
                 'clearances': {key: math.inf for key in clearances},
                 'details': {key: None for key in clearances},
+                'directional_clearances': {'left': math.inf, 'right': math.inf},
+                'directional_details': {'left': None, 'right': None},
+                'invalid_directional_sides': set(),
             }
             for name in ('descent', 'closing', 'lifting')
         }
 
-        def evaluate_pose(phase, sample_index, tcp_pose, opening_width, carrying):
+        def evaluate_pose(phase, sample_index, tcp_pose, opening_width):
+            sample_context = {
+                'timestamp': time.strftime('%Y-%m-%dT%H:%M:%S'),
+                'candidate_index': candidate_index + 1,
+                'candidate_angle_deg': (
+                    self._candidate_absolute_opening_angle_degrees_for_index(
+                        candidate_index)),
+                'phase': phase,
+                'sample_index': sample_index,
+                'directional_clearance_model': directional_model,
+                'minimum_clearance_evaluated': phase == 'descent',
+                'minimum_clearance_method': (
+                    'xy_projected_finger_rectangle_to_circle'
+                    if phase == 'descent' else None),
+            }
             adjusted_boxes = []
             box_poses = {}
             sample_clearances = {key: math.inf for key in clearances}
             sample_limiting_obstacles = {key: None for key in clearances}
+            sample_directional_clearances = {'left': math.inf, 'right': math.inf}
+            sample_directional_obstacles = {'left': None, 'right': None}
+            invalid_directional_sides = set()
             sample_obstacles = {}
             for obstacle_index, obstacle in enumerate(obstacles):
                 center = list(map(float, obstacle['xyz']))
@@ -1394,6 +1843,11 @@ class CupGraspExecutor(Node):
                     'right_clearance_m': None,
                     'palm_clearance_m': None,
                     'carried_object_clearance_m': None,
+                    'minimum_clearance_method': (
+                        'xy_projected_finger_rectangle_to_circle'),
+                    'left_directional_clearance_m': None,
+                    'right_directional_clearance_m': None,
+                    'directional_checks': [],
                 }
             for original in boxes:
                 box = copy.deepcopy(original)
@@ -1423,82 +1877,107 @@ class CupGraspExecutor(Node):
                     'size_xyz_m': size,
                 }
 
-            for side, box in adjusted_boxes:
-                footprint, low_z, high_z = self._box_world_bounds(tcp_pose, box)
-                for obstacle_index, obstacle in enumerate(obstacles):
-                    center = obstacle['xyz']
-                    center_x, center_y = map(float, center[:2])
-                    radius = float(obstacle['radius_m'])
-                    horizontal = self._signed_point_polygon_distance(
-                        (center_x, center_y), footprint) - radius
-                    half_height = float(obstacle['height_m']) * 0.5
-                    vertical = self._signed_interval_gap(
-                        low_z, high_z, float(center[2]) - half_height,
-                        float(center[2]) + half_height)
-                    distance = (math.hypot(max(horizontal, 0.0), max(vertical, 0.0)) +
-                                min(max(horizontal, vertical), 0.0))
-                    obstacle_id = obstacle.get(
-                        'collision_id', f'crucible_obstacle_{obstacle_index}')
-                    side_clearance_key = f'{side}_clearance_m'
-                    previous_obstacle_clearance = sample_obstacles[
-                        obstacle_id][side_clearance_key]
-                    if (previous_obstacle_clearance is None or
-                            distance < previous_obstacle_clearance):
-                        sample_obstacles[obstacle_id][side_clearance_key] = distance
-                    if distance < sample_clearances[side]:
-                        sample_clearances[side] = distance
-                        sample_limiting_obstacles[side] = obstacle_id
-                    if distance < clearances[side]:
-                        clearances[side] = distance
-                        limiting_obstacles[side] = obstacle_id
-                    if distance < phase_data[phase]['clearances'][side]:
-                        phase_data[phase]['clearances'][side] = distance
-                        phase_data[phase]['details'][side] = {
-                            'obstacle_id': obstacle_id,
-                            'sample_index': sample_index,
-                            'tcp_pose': self._tcp_pose_diagnostic(tcp_pose),
-                        }
+            opening_axis_xy = np.subtract(
+                box_poses['left']['center_xyz_m'][:2],
+                box_poses['right']['center_xyz_m'][:2])
+            if (not np.isfinite(opening_axis_xy).all() or
+                    np.linalg.norm(opening_axis_xy) < 1e-9):
+                self._write_clearance_diagnostic({
+                    **sample_context,
+                    'record_type': 'directional_geometry_error',
+                    'directional_clearance_status': 'invalid',
+                    'exclusion_reason': 'invalid_geometry',
+                    'invalid_field': 'opening_axis_xy',
+                }, flush=True)
+                raise ValueError('无法从左右指中心确定有效的开口轴')
+            if phase == 'descent':
+                for side, box in adjusted_boxes:
+                    if side not in ('left', 'right'):
+                        continue
+                    corners = self._box_world_corners(tcp_pose, box)
+                    footprint = self._convex_hull(corners[:, :2])
+                    for obstacle_index, obstacle in enumerate(obstacles):
+                        obstacle_id = obstacle.get(
+                            'collision_id', f'crucible_obstacle_{obstacle_index}')
+                        center = obstacle['xyz']
+                        center_x, center_y = map(float, center[:2])
+                        radius = float(obstacle['radius_m'])
+                        distance = self._signed_point_polygon_distance(
+                            (center_x, center_y), footprint) - radius
+                        side_clearance_key = f'{side}_clearance_m'
+                        previous_obstacle_clearance = sample_obstacles[
+                            obstacle_id][side_clearance_key]
+                        if (previous_obstacle_clearance is None or
+                                distance < previous_obstacle_clearance):
+                            sample_obstacles[obstacle_id][side_clearance_key] = distance
+                        if distance < sample_clearances[side]:
+                            sample_clearances[side] = distance
+                            sample_limiting_obstacles[side] = obstacle_id
+                        if distance < clearances[side]:
+                            clearances[side] = distance
+                            limiting_obstacles[side] = obstacle_id
+                        if distance < phase_data[phase]['clearances'][side]:
+                            phase_data[phase]['clearances'][side] = distance
+                            phase_data[phase]['details'][side] = {
+                                'obstacle_id': obstacle_id,
+                                'sample_index': sample_index,
+                                'tcp_pose': self._tcp_pose_diagnostic(tcp_pose),
+                            }
 
-            if carrying:
-                center = tcp_pose.pose.position
-                radius = float(self.get_parameter('cup_radius').value)
-                half_height = float(self.get_parameter('cup_height').value) * 0.5
+            for original in directional_boxes:
+                box = copy.deepcopy(original)
+                center = list(map(float, box['center_m']))
+                size = list(map(float, box['size_m']))
+                if abs(center[1]) <= 1e-9:
+                    continue
+                center[1] = math.copysign(
+                    opening_width * 0.5 + size[1] * 0.5, center[1])
+                side = 'left' if center[1] > 0.0 else 'right'
+                box['center_m'] = center
+                corners = self._box_world_corners(tcp_pose, box)
+                outward_axis = opening_axis_xy * (
+                    1.0 if side == 'left' else -1.0)
                 for obstacle_index, obstacle in enumerate(obstacles):
-                    other_center = obstacle['xyz']
-                    horizontal = math.hypot(
-                        center.x - other_center[0], center.y - other_center[1])
-                    horizontal -= radius + float(obstacle['radius_m'])
-                    vertical = self._signed_interval_gap(
-                        center.z - half_height, center.z + half_height,
-                        float(other_center[2]) - float(obstacle['height_m']) * 0.5,
-                        float(other_center[2]) + float(obstacle['height_m']) * 0.5)
-                    distance = (math.hypot(max(horizontal, 0.0), max(vertical, 0.0)) +
-                                min(max(horizontal, vertical), 0.0))
                     obstacle_id = obstacle.get(
                         'collision_id', f'crucible_obstacle_{obstacle_index}')
-                    sample_obstacles[obstacle_id][
-                        'carried_object_clearance_m'] = distance
-                    if distance < sample_clearances['carried_object']:
-                        sample_clearances['carried_object'] = distance
-                        sample_limiting_obstacles['carried_object'] = obstacle_id
-                    if distance < clearances['carried_object']:
-                        clearances['carried_object'] = distance
-                        limiting_obstacles['carried_object'] = obstacle_id
-                    if distance < phase_data[phase]['clearances']['carried_object']:
-                        phase_data[phase]['clearances']['carried_object'] = distance
-                        phase_data[phase]['details']['carried_object'] = {
+                    check = self._directional_box_clearance(
+                        corners, obstacle, outward_axis, corners.mean(axis=0))
+                    sample_obstacles[obstacle_id]['directional_checks'].append({
+                        'finger': side,
+                        'directional_model': directional_model,
+                        'directional_box_size_xyz_m': size,
+                        **check})
+                    if check['directional_clearance_status'] == 'invalid':
+                        invalid_directional_sides.add(side)
+                        phase_data[phase]['invalid_directional_sides'].add(side)
+                    directional_gap = check['directional_clearance_m']
+                    if directional_gap is None:
+                        continue
+                    directional_key = f'{side}_directional_clearance_m'
+                    previous_gap = sample_obstacles[obstacle_id][directional_key]
+                    if previous_gap is None or directional_gap < previous_gap:
+                        sample_obstacles[obstacle_id][directional_key] = directional_gap
+                    if directional_gap < sample_directional_clearances[side]:
+                        sample_directional_clearances[side] = directional_gap
+                        sample_directional_obstacles[side] = obstacle_id
+                    if directional_gap < directional_clearances[side]:
+                        directional_clearances[side] = directional_gap
+                        directional_limiting_obstacles[side] = obstacle_id
+                    if directional_gap < phase_data[phase]['directional_clearances'][side]:
+                        phase_data[phase]['directional_clearances'][side] = directional_gap
+                        phase_data[phase]['directional_details'][side] = {
                             'obstacle_id': obstacle_id,
                             'sample_index': sample_index,
                             'tcp_pose': self._tcp_pose_diagnostic(tcp_pose),
                         }
 
             self._write_clearance_diagnostic({
+                **sample_context,
                 'record_type': 'path_sample',
-                'timestamp': time.strftime('%Y-%m-%dT%H:%M:%S'),
-                'candidate_index': self.grasp_candidate_index + 1,
-                'candidate_angle_deg': self._candidate_absolute_opening_angle_degrees(),
-                'phase': phase,
-                'sample_index': sample_index,
+                'minimum_clearance_evaluated': phase == 'descent',
+                'minimum_clearance_method': (
+                    'xy_projected_finger_rectangle_to_circle'
+                    if phase == 'descent' else None),
                 'opening_width_m': opening_width,
                 'tcp_pose': self._tcp_pose_diagnostic(tcp_pose),
                 'left_box_pose': box_poses.get('left'),
@@ -1510,14 +1989,28 @@ class CupGraspExecutor(Node):
                 'right_clearance_m': (sample_clearances['right']
                                       if math.isfinite(sample_clearances['right']) else None),
                 'right_limiting_obstacle_id': sample_limiting_obstacles['right'],
-                'palm_clearance_m': (sample_clearances['palm']
-                                     if math.isfinite(sample_clearances['palm']) else None),
-                'palm_limiting_obstacle_id': sample_limiting_obstacles['palm'],
-                'carried_object_clearance_m': (
-                    sample_clearances['carried_object']
-                    if math.isfinite(sample_clearances['carried_object']) else None),
-                'carried_object_limiting_obstacle_id': (
-                    sample_limiting_obstacles['carried_object']),
+                'palm_clearance_m': None,
+                'palm_limiting_obstacle_id': None,
+                'left_directional_clearance_m': (
+                    sample_directional_clearances['left']
+                    if math.isfinite(sample_directional_clearances['left'])
+                    else None),
+                'left_directional_obstacle_id': sample_directional_obstacles['left'],
+                'left_directional_clearance_status': (
+                    'invalid' if 'left' in invalid_directional_sides
+                    else 'finite' if math.isfinite(sample_directional_clearances['left'])
+                    else 'unobstructed'),
+                'right_directional_clearance_m': (
+                    sample_directional_clearances['right']
+                    if math.isfinite(sample_directional_clearances['right'])
+                    else None),
+                'right_directional_obstacle_id': sample_directional_obstacles['right'],
+                'right_directional_clearance_status': (
+                    'invalid' if 'right' in invalid_directional_sides
+                    else 'finite' if math.isfinite(sample_directional_clearances['right'])
+                    else 'unobstructed'),
+                'carried_object_clearance_m': None,
+                'carried_object_limiting_obstacle_id': None,
                 'obstacles': list(sample_obstacles.values()),
             })
 
@@ -1525,10 +2018,10 @@ class CupGraspExecutor(Node):
         closed_width = 2.0 * float(self.get_parameter('cup_radius').value)
         step = max(step, 1e-4)
         segments = (
-            ('descent', pregrasp, grasp, open_width, open_width, False),
-            ('lifting', grasp, lift, closed_width, closed_width, True),
+            ('descent', pregrasp, grasp, open_width, open_width),
+            ('lifting', grasp, lift, closed_width, closed_width),
         )
-        for phase, start, finish, start_width, finish_width, carrying in segments:
+        for phase, start, finish, start_width, finish_width in segments:
             start_position = start.pose.position
             finish_position = finish.pose.position
             start_xyz = np.array([start_position.x, start_position.y, start_position.z])
@@ -1542,21 +2035,44 @@ class CupGraspExecutor(Node):
                  sample.pose.position.z) = (
                     start_xyz + (finish_xyz - start_xyz) * ratio).tolist()
                 width = start_width + (finish_width - start_width) * ratio
-                evaluate_pose(phase, index, sample, width, carrying)
+                evaluate_pose(phase, index, sample, width)
 
         close_steps = max(1, int(math.ceil((open_width - closed_width) / 0.005)))
         for index in range(close_steps + 1):
             ratio = index / close_steps
             width = open_width + (closed_width - open_width) * ratio
-            evaluate_pose('closing', index, grasp, width, False)
+            evaluate_pose('closing', index, grasp, width)
 
         phase_clearances = {}
+        phase_directional = {}
         for phase, values in phase_data.items():
+            phase_directional[phase] = {}
+            for side in ('left', 'right'):
+                directional_gap = values['directional_clearances'][side]
+                detail = values['directional_details'][side]
+                phase_directional[phase][side] = {
+                    'clearance_m': (directional_gap
+                                    if math.isfinite(directional_gap)
+                                    else None),
+                    'search_distance_limit_m': DIRECTIONAL_SEARCH_LIMIT_M,
+                    'directional_clearance_status': (
+                        'invalid' if side in values['invalid_directional_sides']
+                        else 'finite' if detail else 'unobstructed'),
+                    'obstacle_id': detail['obstacle_id'] if detail else None,
+                    'sample_index': detail['sample_index'] if detail else None,
+                }
             finite_parts = [part for part, value in values['clearances'].items()
                             if math.isfinite(value)]
             if not finite_parts:
                 phase_clearances[phase] = {
                     'phase': phase,
+                    'evaluated': phase == 'descent',
+                    'minimum_clearance_method': (
+                        'xy_projected_finger_rectangle_to_circle'
+                        if phase == 'descent' else None),
+                    'skip_reason': (
+                        None if phase == 'descent'
+                        else 'minimum XY clearance is evaluated during descent only'),
                     'min_clearance_m': None,
                     'limiting_part': None,
                     'obstacle_id': None,
@@ -1571,6 +2087,9 @@ class CupGraspExecutor(Node):
             detail = values['details'][limiting_part]
             phase_clearances[phase] = {
                 'phase': phase,
+                'evaluated': True,
+                'minimum_clearance_method': (
+                    'xy_projected_finger_rectangle_to_circle'),
                 'min_clearance_m': values['clearances'][limiting_part],
                 'limiting_part': limiting_part,
                 **detail,
@@ -1578,7 +2097,19 @@ class CupGraspExecutor(Node):
                     part: value if math.isfinite(value) else None
                     for part, value in values['clearances'].items()},
             }
-        return clearances, limiting_obstacles, phase_clearances
+        finite_sides = [side for side, value in directional_clearances.items()
+                        if math.isfinite(value)]
+        limiting_side = (min(finite_sides, key=directional_clearances.get)
+                         if finite_sides else None)
+        directional_clearance = (directional_clearances[limiting_side]
+                                 if limiting_side is not None
+                                 else math.inf)
+        directional_obstacle = (directional_limiting_obstacles[limiting_side]
+                                if limiting_side is not None else None)
+        directional_sides = self._directional_side_summary(phase_directional)
+        return (clearances, limiting_obstacles, phase_clearances,
+                directional_clearance, directional_obstacle, phase_directional,
+                directional_sides)
 
     @staticmethod
     def _tcp_pose_diagnostic(tcp_pose):
@@ -1591,17 +2122,101 @@ class CupGraspExecutor(Node):
                                  orientation.z, orientation.w],
         }
 
-    def _log_candidate_clearance_diagnostics(self, phase_clearances):
+    @staticmethod
+    def _directional_clearance_status(phase_directional, obstacle_id):
+        if any(check['directional_clearance_status'] == 'invalid'
+               for phase in phase_directional.values() for check in phase.values()):
+            return 'invalid'
+        return 'finite' if obstacle_id is not None else 'unobstructed'
+
+    @staticmethod
+    def _directional_side_summary(phase_directional):
+        summary = {}
+        for side in ('left', 'right'):
+            checks = [(phase, values[side])
+                      for phase, values in phase_directional.items()]
+            finite = [(phase, check) for phase, check in checks
+                      if check['directional_clearance_status'] == 'finite']
+            invalid = any(check['directional_clearance_status'] == 'invalid'
+                          for _, check in checks)
+            if invalid:
+                summary[side] = {
+                    'status': 'invalid',
+                    'clearance_m': None,
+                    'obstacle_id': None,
+                    'phase': None,
+                    'sample_index': None,
+                    'search_distance_limit_m': DIRECTIONAL_SEARCH_LIMIT_M,
+                }
+            elif finite:
+                phase, closest = min(finite, key=lambda item: item[1]['clearance_m'])
+                summary[side] = {
+                    'status': 'finite',
+                    'clearance_m': closest['clearance_m'],
+                    'obstacle_id': closest['obstacle_id'],
+                    'phase': phase,
+                    'sample_index': closest['sample_index'],
+                    'search_distance_limit_m': DIRECTIONAL_SEARCH_LIMIT_M,
+                }
+            else:
+                summary[side] = {
+                    'status': 'unobstructed',
+                    'clearance_m': None,
+                    'obstacle_id': None,
+                    'phase': None,
+                    'sample_index': None,
+                    'search_distance_limit_m': DIRECTIONAL_SEARCH_LIMIT_M,
+                }
+        return summary
+
+    @staticmethod
+    def _format_directional_hit(result):
+        if not result or result.get('status') == 'unobstructed':
+            return 'null（100 mm内未碰到障碍物）'
+        if result.get('status') == 'invalid':
+            return '无效'
+        if result.get('status') == 'not_evaluated':
+            return '未计算'
+        return (f'{result["clearance_m"] * 1000:.1f} mm 到 '
+                f'{result.get("obstacle_id") or "未知障碍"} '
+                f'({result.get("phase")})')
+
+    def _log_candidate_clearance_diagnostics(self, phase_clearances,
+                                             directional_clearance=math.inf,
+                                             directional_obstacle=None,
+                                             phase_directional=None,
+                                             directional_sides=None):
+        directional_sides = (directional_sides or
+                              self._directional_side_summary(phase_directional or {}))
         report = {
             'record_type': 'candidate_phase_summary',
             'timestamp': time.strftime('%Y-%m-%dT%H:%M:%S'),
             'candidate_index': self.grasp_candidate_index + 1,
             'grasp_direction_deg': self._candidate_absolute_opening_angle_degrees(),
+            'minimum_clearance_method': (
+                'xy_projected_finger_rectangle_to_circle'),
+            'minimum_clearance_sign_convention': (
+                'positive=separated, zero=touching, negative=overlap'),
             'phase_clearances': phase_clearances,
+            'directional_clearance_m': (
+                directional_clearance if math.isfinite(directional_clearance) else None),
+            'directional_limiting_obstacle_id': directional_obstacle,
+            'directional_clearance_status': self._directional_clearance_status(
+                phase_directional or {}, directional_obstacle),
+            'phase_directional_clearances': phase_directional or {},
+            'finger_outward_clearances': directional_sides,
         }
         serialized = self._write_clearance_diagnostic(report, flush=True)
         if serialized is not None:
             self.get_logger().info('抓取候选净距分阶段诊断 ' + serialized)
+        side_text = ', '.join(
+            f'{side}={self._format_directional_hit(result)}'
+            for side, result in directional_sides.items())
+        self.get_logger().info(
+            f'候选 #{self.grasp_candidate_index + 1} · '
+            f'开口轴绝对角 {self._candidate_absolute_opening_angle_degrees():.1f}° · '
+            f'沿指尖碰撞盒向外搜索 ≤{DIRECTIONAL_SEARCH_LIMIT_M * 1000:.0f} mm · '
+            f'左/右手指净距 {side_text}')
 
     def _write_clearance_diagnostic(self, report, flush=False):
         try:
@@ -2030,6 +2645,8 @@ class CupGraspExecutor(Node):
             self._stop(f'Arm execution failed at {key}: {exc}')
             return
         self.get_logger().info(f'Reached {key}')
+        if key == 'grasp':
+            self._record_actual_grasp_orientation()
         if key == 'pregrasp':
             self.phase = 'OPEN'
             return
