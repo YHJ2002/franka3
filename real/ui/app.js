@@ -1049,7 +1049,7 @@ function mount() {
         ${coordinateFields('a', '抓取目标 A', true)}
         ${coordinateFields('b', '放置中心 B', false)}
         <section class="side-section">
-          <label class="field">抓取方向<select id="crucible-grasp-angle">
+          <label class="field">抓取方向（fr3_link0 +X为0°，逆时针）<select id="crucible-grasp-angle">
             <option value="auto">自动优选角度</option>
           </select></label>
           <p class="metadata text-hint">固定角度仍会经过 IK、路径和碰撞检查。</p>
@@ -1577,7 +1577,7 @@ function renderCruciblePage() {
       angleSelect.replaceChildren(new Option('自动优选角度', 'auto'));
       for (const angle of configuredAngles) {
         const value = Number(angle);
-        angleSelect.add(new Option(`${value}°`, String(value)));
+        angleSelect.add(new Option(`${value}°（+X起算）`, String(value)));
       }
       angleSelect.dataset.configuredAngles = optionsKey;
     }
@@ -1676,7 +1676,7 @@ async function startCrucibleTask() {
   }
   const targetLabel = task.a && task.a.targetNumber ? `坩埚 #${task.a.targetNumber}` : '画面点选的坩埚';
   const selectedAngle = $('crucible-grasp-angle').value;
-  const angleLabel = selectedAngle === 'auto' ? '自动优选抓取方向' : `固定抓取方向 ${selectedAngle}°`;
+  const angleLabel = selectedAngle === 'auto' ? '自动优选抓取方向' : `固定抓取方向 ${selectedAngle}°（fr3_link0 +X起算）`;
   if (!window.confirm(`启动“${taskMode.label}”，目标为${targetLabel}，${angleLabel}？`)) return;
   const start = $('crucible-start');
   start.disabled = true;

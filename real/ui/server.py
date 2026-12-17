@@ -1824,12 +1824,17 @@ class Console(Node):
         proxy.header.frame_id = attached.link_name
         proxy.id = 'crucible_gripper_proxy'
         proxy.operation = CollisionObject.ADD
-        tcp = self.tcp_config
-        tcp_q = np.asarray(tcp['quaternion_xyzw'], dtype=float)
-        tcp_t = np.asarray(tcp['translation_m'], dtype=float)
+        grasp = self.crucible_config['grasp']
+        tcp_q, tcp_t = self.tool_transform()
+        compensation = float(grasp.get('gripper_mount_yaw_compensation_deg', 0.0))
+        if not math.isfinite(compensation):
+            raise ValueError('夹爪安装角补偿必须是有限数值')
+        half_yaw = math.radians(compensation) * 0.5
+        tcp_q = self.quaternion_product(
+            tcp_q, [0.0, 0.0, math.sin(half_yaw), math.cos(half_yaw)])
         rotation = rotation_matrix(tcp_q)
         open_width = float(self.gripper_config['maximum_width'])
-        for box in self.crucible_config['grasp']['gripper_collision_boxes_tcp']:
+        for box in grasp['gripper_collision_boxes_tcp']:
             shape = SolidPrimitive(type=SolidPrimitive.BOX,
                                    dimensions=list(map(float, box['size_m'])))
             pose = PoseStamped().pose
@@ -1841,7 +1846,7 @@ class Console(Node):
             center = tcp_t + rotation @ local_center
             pose.position.x, pose.position.y, pose.position.z = center.tolist()
             pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w = (
-                tcp_q.tolist())
+                tcp_q)
             proxy.primitives.append(shape)
             proxy.primitive_poses.append(pose)
         attached.object = proxy

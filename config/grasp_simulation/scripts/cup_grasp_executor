@@ -43,6 +43,14 @@ from tf2_ros import Buffer, TransformListener
 
 ARM_JOINT_NAMES = tuple(f'fr3_joint{index}' for index in range(1, 8))
 DIRECTIONAL_SEARCH_LIMIT_M = 0.100
+GRASP_ANGLE_ZERO_AXIS = 'fr3_link0 +X'
+GRASP_ANGLE_POSITIVE_DIRECTION = 'counterclockwise'
+GRASP_ANGLE_PERIOD_DEG = 180.0
+GRASP_ANGLE_REFERENCE = {
+    'zero_axis': GRASP_ANGLE_ZERO_AXIS,
+    'positive_direction': GRASP_ANGLE_POSITIVE_DIRECTION,
+    'symmetry_period_deg': GRASP_ANGLE_PERIOD_DEG,
+}
 TASK_COLLISION_OBJECT_IDS = frozenset({
     'plastic_cup', 'chips_package', 'selected_crucible', 'crucible_gripper_proxy',
 })
@@ -115,6 +123,7 @@ class CupGraspExecutor(Node):
         self.declare_parameter('tcp_qy', 0.0)
         self.declare_parameter('tcp_qz', 0.0)
         self.declare_parameter('tcp_qw', 1.0)
+        self.declare_parameter('gripper_mount_yaw_compensation_deg', 0.0)
         self.poses = {}
         self.pose_received_at = {}
         self.poses_locked = False
@@ -796,11 +805,13 @@ class CupGraspExecutor(Node):
                                if value.strip()]
             if (not absolute_angles or
                     not all(math.isfinite(value) for value in absolute_angles)):
-                raise ValueError('夹爪开口轴绝对角列表必须为有限非空数值')
+                raise ValueError(
+                    '夹爪开口轴角（fr3_link0 +X起算、逆时针）必须为有限非空数值')
             if any(not -180.0 <= value < 180.0 for value in absolute_angles):
-                raise ValueError('夹爪开口轴绝对角必须位于 [-180°, 180°)')
+                raise ValueError(
+                    '夹爪开口轴角（fr3_link0 +X起算、逆时针）必须位于 [-180°, 180°)')
         except ValueError as exc:
-            self._stop(f'夹爪开口轴绝对角配置无效：{exc}')
+            self._stop(f'夹爪开口轴角配置无效：{exc}')
             return
         opening_axis_base = self._rotate(base_q, [0.0, 1.0, 0.0])
         opening_axis_xy_norm = math.hypot(
@@ -809,6 +820,7 @@ class CupGraspExecutor(Node):
                 opening_axis_xy_norm < 1e-6):
             self._stop('基础 TCP 姿态的夹爪开口轴在基座 XY 平面上的投影无效')
             return
+        # Measure the undirected opening axis counterclockwise from fr3_link0 +X.
         base_opening_angle = math.atan2(opening_axis_base[1], opening_axis_base[0])
         for absolute_angle_deg in absolute_angles:
             relative_yaw = math.radians(absolute_angle_deg) - base_opening_angle
@@ -878,6 +890,7 @@ class CupGraspExecutor(Node):
                                 'candidate_index': candidate_index + 1,
                                 'candidate_angle_deg': self._candidate_absolute_opening_angle_degrees_for_index(
                                     candidate_index),
+                                'grasp_angle_reference': dict(GRASP_ANGLE_REFERENCE),
                                 'actual_model_clearances': candidate[13],
                                 'expanded_model_clearances': envelope_sides,
                                 'expanded_model_min_clearance_m': (
@@ -966,6 +979,7 @@ class CupGraspExecutor(Node):
                 'candidate_index': (selected_index + 1
                                     if selected_index is not None else None),
                 'candidate_angle_deg': selected_angle,
+                'grasp_angle_reference': dict(GRASP_ANGLE_REFERENCE),
                 'minimum_clearance_method': (
                     'xy_projected_finger_rectangle_to_circle'),
                 'grasp_angle_selection': str(
@@ -993,6 +1007,10 @@ class CupGraspExecutor(Node):
                     conservative_directional.get(selected_index, (None, None, None, None))[3]
                     if selected_index in conservative_directional else None),
                 'tcp_pose': self._tcp_pose_diagnostic(grasp),
+                'gripper_mount_yaw_compensation_deg': float(self.get_parameter(
+                    'gripper_mount_yaw_compensation_deg').value),
+                'flange_goal_pose': self._tcp_pose_diagnostic(
+                    self._tcp_target_as_flange(grasp)),
             }, flush=True)
             side_text = ', '.join(
                 f'{side}={self._format_directional_hit(result)}'
@@ -1035,6 +1053,7 @@ class CupGraspExecutor(Node):
                     'timestamp': time.strftime('%Y-%m-%dT%H:%M:%S'),
                     'candidate_index': self.grasp_candidate_index + 1,
                     'candidate_angle_deg': self._candidate_absolute_opening_angle_degrees(),
+                    'grasp_angle_reference': dict(GRASP_ANGLE_REFERENCE),
                     'error': str(exc),
                     'finger_outward_clearances': {
                         'left': {'status': 'invalid', 'clearance_m': None,
@@ -1045,7 +1064,7 @@ class CupGraspExecutor(Node):
                 }, flush=True)
                 self.get_logger().warning(
                     f'候选 #{self.grasp_candidate_index + 1} · '
-                    f'开口轴绝对角 {self._candidate_absolute_opening_angle_degrees():.1f}° · '
+                    f'+X起算开口轴角 {self._candidate_absolute_opening_angle_degrees():.1f}° · '
                     f'左指沿轴净距 invalid，右指沿轴净距 invalid · {exc}')
                 self.grasp_candidate_index += 1
                 self._evaluate_next_grasp_candidate()
@@ -1100,7 +1119,7 @@ class CupGraspExecutor(Node):
                     for side, result in directional_sides.items())
                 self.get_logger().info(
                     f'拒绝抓取候选 #{self.grasp_candidate_index + 1} · '
-                    f'开口轴绝对角 {self._candidate_absolute_opening_angle_degrees():.1f}° · '
+                    f'+X起算开口轴角 {self._candidate_absolute_opening_angle_degrees():.1f}° · '
                     f'左/右手指沿轴净距 {directional_text} · '
                     f'IK/碰撞代码 {result.error_code.val}')
         except Exception as exc:
@@ -1203,8 +1222,7 @@ class CupGraspExecutor(Node):
         collision.header.frame_id = attached.link_name
         collision.id = 'crucible_gripper_proxy'
         collision.operation = CollisionObject.ADD
-        tcp_q = [float(self.get_parameter(f'tcp_q{axis}').value)
-                 for axis in ('x', 'y', 'z', 'w')]
+        tcp_q = self._flange_to_grasp_frame_quaternion()
         tcp_translation = [float(self.get_parameter(f'tcp_{axis}').value)
                            for axis in ('x', 'y', 'z')]
         for box in boxes:
@@ -1370,6 +1388,7 @@ class CupGraspExecutor(Node):
                 'timestamp': time.strftime('%Y-%m-%dT%H:%M:%S'),
                 'candidate_index': self.grasp_candidate_index + 1,
                 'candidate_angle_deg': self._candidate_absolute_opening_angle_degrees(),
+                'grasp_angle_reference': dict(GRASP_ANGLE_REFERENCE),
                 'minimum_clearance_method': (
                     'xy_projected_finger_rectangle_to_circle'),
                 'joint_motion_score': score,
@@ -1391,7 +1410,7 @@ class CupGraspExecutor(Node):
                 for side, result in directional_sides.items())
             self.get_logger().info(
                 f'候选 #{self.grasp_candidate_index + 1} · '
-                f'fr3_link0 开口轴绝对角 '
+                f'fr3_link0 +X起算开口轴角 '
                 f'{self._candidate_absolute_opening_angle_degrees():.1f}° 通过 · '
                 f'左右指 XY 投影最小净距 '
                 f'{clearance * 1000:.1f} mm · 左指 {clearances["left"] * 1000:.1f} mm '
@@ -1416,7 +1435,7 @@ class CupGraspExecutor(Node):
                 for side, result in directional_sides.items())
             self.get_logger().warning(
                 f'拒绝坩埚候选 #{self.grasp_candidate_index + 1} '
-                f'(fr3_link0 开口轴绝对角 '
+                f'(fr3_link0 +X起算开口轴角 '
                 f'{self._candidate_absolute_opening_angle_degrees():.1f}°) · '
                 f'左/右手指沿轴净距 {directional_text} · {exc}')
         self._restore_target_after_candidate()
@@ -1445,6 +1464,7 @@ class CupGraspExecutor(Node):
 
     @classmethod
     def _opening_axis_absolute_angle_deg(cls, quaternion_xyzw):
+        """Return the opening-line angle from fr3_link0 +X, counterclockwise."""
         axis = np.asarray(cls._rotate(quaternion_xyzw, [0.0, 1.0, 0.0]), dtype=float)
         axis_xy_norm = float(np.linalg.norm(axis[:2]))
         if not np.isfinite(axis).all() or axis_xy_norm < 1e-9:
@@ -1475,6 +1495,7 @@ class CupGraspExecutor(Node):
                 configured_angles[candidate_index]
                 if candidate_index is not None and candidate_index < len(configured_angles)
                 else None),
+            'grasp_angle_reference': dict(GRASP_ANGLE_REFERENCE),
             'selected_goal_opening_angle_deg': goal_angle,
             'selected_goal_opening_axis_base': goal_axis,
             'selected_goal_quaternion_xyzw': goal_quaternion,
@@ -1518,7 +1539,8 @@ class CupGraspExecutor(Node):
                 'measured_minus_goal_angle_deg': angle_error,
             })
             self.get_logger().info(
-                f'抓取姿态核对 · 候选角 {report["calculated_candidate_angle_deg"]} · '
+                f'抓取姿态核对 · +X起算候选角 '
+                f'{report["calculated_candidate_angle_deg"]}° · '
                 f'目标TCP开口轴 {goal_angle:.1f}° · '
                 f'抓取完成后实测 {measured_angle:.1f}° · 差值 {angle_error:+.2f}°')
         except Exception as exc:
@@ -1801,6 +1823,7 @@ class CupGraspExecutor(Node):
                 'candidate_angle_deg': (
                     self._candidate_absolute_opening_angle_degrees_for_index(
                         candidate_index)),
+                'grasp_angle_reference': dict(GRASP_ANGLE_REFERENCE),
                 'phase': phase,
                 'sample_index': sample_index,
                 'directional_clearance_model': directional_model,
@@ -2193,6 +2216,7 @@ class CupGraspExecutor(Node):
             'timestamp': time.strftime('%Y-%m-%dT%H:%M:%S'),
             'candidate_index': self.grasp_candidate_index + 1,
             'grasp_direction_deg': self._candidate_absolute_opening_angle_degrees(),
+            'grasp_angle_reference': dict(GRASP_ANGLE_REFERENCE),
             'minimum_clearance_method': (
                 'xy_projected_finger_rectangle_to_circle'),
             'minimum_clearance_sign_convention': (
@@ -2214,7 +2238,7 @@ class CupGraspExecutor(Node):
             for side, result in directional_sides.items())
         self.get_logger().info(
             f'候选 #{self.grasp_candidate_index + 1} · '
-            f'开口轴绝对角 {self._candidate_absolute_opening_angle_degrees():.1f}° · '
+            f'+X起算开口轴角 {self._candidate_absolute_opening_angle_degrees():.1f}° · '
             f'沿指尖碰撞盒向外搜索 ≤{DIRECTIONAL_SEARCH_LIMIT_M * 1000:.0f} mm · '
             f'左/右手指净距 {side_text}')
 
@@ -2278,6 +2302,7 @@ class CupGraspExecutor(Node):
             'timestamp': time.strftime('%Y-%m-%dT%H:%M:%S'),
             'candidate_index': candidate_index,
             'candidate_angle_deg': angle_deg,
+            'grasp_angle_reference': dict(GRASP_ANGLE_REFERENCE),
             'coordinate_frame': tcp_pose.header.frame_id or 'fr3_link0',
             'tcp_position_m': [position.x, position.y, position.z],
             'tcp_quaternion_xyzw': q,
@@ -2295,7 +2320,7 @@ class CupGraspExecutor(Node):
         serialized = self._write_clearance_diagnostic(report, flush=True)
         if serialized is not None:
             self.get_logger().info(
-                f'抓取候选姿态诊断 · 角度 {angle_deg:.1f}° · '
+                f'抓取候选姿态诊断 · +X起算角度 {angle_deg:.1f}° · '
                 f'TCP {report["tcp_position_m"]} · 开口轴 {opening_axis}')
 
     def _log_obstacle_models(self):
@@ -2990,26 +3015,32 @@ class CupGraspExecutor(Node):
             pose.orientation.z = aw * bz + ax * by - ay * bx + az * bw
             pose.orientation.w = aw * bw - ax * bx - ay * by - az * bz
 
+    def _flange_to_grasp_frame_quaternion(self):
+        tcp_quaternion = [
+            float(self.get_parameter(f'tcp_q{axis}').value)
+            for axis in ('x', 'y', 'z', 'w')]
+        compensation = float(self.get_parameter('gripper_mount_yaw_compensation_deg').value)
+        if compensation == 0.0:
+            return tcp_quaternion
+        if not math.isfinite(compensation):
+            raise ValueError('夹爪安装角补偿必须是有限数值')
+        half_yaw = math.radians(compensation) * 0.5
+        # Inverting this local-Z correction turns the flange by the configured
+        # amount in base XY when the grasp frame points downwards.
+        return self._quaternion_product(
+            tcp_quaternion, [0.0, 0.0, math.sin(half_yaw), math.cos(half_yaw)])
+
     def _tcp_target_as_flange(self, target):
         translation = [
             float(self.get_parameter(f'tcp_{axis}').value)
             for axis in ('x', 'y', 'z')]
-        tcp_quaternion = [
-            float(self.get_parameter(f'tcp_q{axis}').value)
-            for axis in ('x', 'y', 'z', 'w')]
+        tcp_quaternion = self._flange_to_grasp_frame_quaternion()
         target_quaternion = target.pose.orientation
         tcp_inverse = [-tcp_quaternion[0], -tcp_quaternion[1],
                        -tcp_quaternion[2], tcp_quaternion[3]]
         target_q = [target_quaternion.x, target_quaternion.y,
                     target_quaternion.z, target_quaternion.w]
-        ax, ay, az, aw = target_q
-        bx, by, bz, bw = tcp_inverse
-        flange_q = [
-            aw * bx + ax * bw + ay * bz - az * by,
-            aw * by - ax * bz + ay * bw + az * bx,
-            aw * bz + ax * by - ay * bx + az * bw,
-            aw * bw - ax * bx - ay * by - az * bz,
-        ]
+        flange_q = self._quaternion_product(target_q, tcp_inverse)
         rotated_translation = self._rotate(flange_q, translation)
 
         flange_target = copy.deepcopy(target)

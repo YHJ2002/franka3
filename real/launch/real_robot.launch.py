@@ -241,6 +241,8 @@ def generate_launch_description():
             'gripper_max_effort': str(crucible_grasp['gripper']['ros_contact_effort']),
             'gripper_open_width': str(gripper['maximum_width']),
             'node_name': 'crucible_grasp_executor',
+            'gripper_mount_yaw_compensation_deg': str(
+                crucible_grasp.get('gripper_mount_yaw_compensation_deg', 0.0)),
             'object_name': '陶瓷坩埚',
             'collision_shape': 'cylinder',
             'collision_object_id': 'selected_crucible',

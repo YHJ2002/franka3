@@ -21,9 +21,12 @@ detection:
   max_projected_diagonal_m: 0.105
 grasp:
   direction_count: 7
-  # Absolute azimuth of the TCP +Y opening axis in fr3_link0, measured
+  # Absolute azimuth of the gripper opening axis in fr3_link0, measured
   # counterclockwise from +X and normalized to the gripper's 180-degree symmetry.
   opening_axis_absolute_angles_deg: [0, 22.5, 45, 67.5, 90, 112.5, 135]
+  # Fixed tool mounting correction. Negative turns the flange clockwise in
+  # the base XY plane for the downward-facing grasp poses.
+  gripper_mount_yaw_compensation_deg: -45.0
   pose_method: rgbd_ransac_circle_on_table
   table_z_hint_m: -0.030
   pregrasp_distance_m: 0.100
